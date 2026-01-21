@@ -39,8 +39,6 @@ jobs:
             type=raw,value=latest 
 
       - name: Build and Publish
-        # 【重要修正】此条件确保只有在标签生成步骤成功运行时（即在 main 分支 push 时），才执行构建和推送。
-        if: steps.metadata.outputs.tags != ''
         uses: docker/build-push-action@v4
         with:
           context: .
