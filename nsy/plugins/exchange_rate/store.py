@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -48,6 +49,13 @@ class ExchangeStore:
                     );
                     CREATE INDEX IF NOT EXISTS ix_exchange_subscription_due
                         ON exchange_subscription (next_due);
+                    CREATE TABLE IF NOT EXISTS exchange_report_progress (
+                        bot_id TEXT NOT NULL,
+                        group_id TEXT NOT NULL,
+                        generation TEXT NOT NULL,
+                        snapshot_json TEXT NOT NULL,
+                        PRIMARY KEY (bot_id, group_id, generation)
+                    );
                 """)
             self._ready = True
 
@@ -139,8 +147,12 @@ class ExchangeStore:
             cursor = await db.execute(
                 "DELETE FROM exchange_subscription WHERE bot_id=? AND group_id=?", (bot_id, group_id),
             )
+            changed = cursor.rowcount > 0
+            await db.execute(
+                "DELETE FROM exchange_report_progress WHERE bot_id=? AND group_id=?", (bot_id, group_id),
+            )
             await db.commit()
-            return cursor.rowcount > 0
+            return changed
 
     async def due_subscriptions(self, now: datetime) -> list[Subscription]:
         async with self.connect() as db:
@@ -160,10 +172,57 @@ class ExchangeStore:
                 row = await cursor.fetchone()
         return datetime.fromtimestamp(row[0], SHANGHAI) if row[0] is not None else None
 
-    async def advance(self, subscription: Subscription, due: datetime) -> None:
+    async def advance(self, subscription: Subscription, due: datetime, *, completed: bool = False) -> None:
         async with self.connect() as db:
             await db.execute("""
                 UPDATE exchange_subscription SET next_due=?
                 WHERE bot_id=? AND group_id=? AND generation=?
             """, (due.timestamp(), subscription.bot_id, subscription.group_id, subscription.generation))
+            if completed:
+                await db.execute(
+                    "DELETE FROM exchange_report_progress WHERE bot_id=? AND group_id=? AND generation=?",
+                    (subscription.bot_id, subscription.group_id, subscription.generation),
+                )
+            await db.commit()
+
+    async def record_text_sent(self, subscription: Subscription, snapshot: Snapshot) -> None:
+        """只记录数字观测与正文已送达状态；不保存 PNG 或 QQ 上传数据。"""
+        payload = json.dumps({
+            "provider": snapshot.provider,
+            "observations": [[row.date.isoformat(), row.rate] for row in snapshot.observations],
+            "fetched_at": snapshot.fetched_at.isoformat(),
+            "now": snapshot.now.isoformat(),
+            "refresh_failed": snapshot.refresh_failed,
+        })
+        async with self.connect() as db:
+            await db.execute("""
+                INSERT INTO exchange_report_progress (bot_id, group_id, generation, snapshot_json)
+                VALUES (?, ?, ?, ?) ON CONFLICT(bot_id, group_id, generation)
+                DO UPDATE SET snapshot_json=excluded.snapshot_json
+            """, (subscription.bot_id, subscription.group_id, subscription.generation, payload))
+            await db.commit()
+
+    async def pending_snapshot(self, subscription: Subscription) -> Snapshot | None:
+        async with self.connect() as db:
+            async with db.execute(
+                "SELECT snapshot_json FROM exchange_report_progress WHERE bot_id=? AND group_id=? AND generation=?",
+                (subscription.bot_id, subscription.group_id, subscription.generation),
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row[0])
+        return Snapshot(
+            payload["provider"],
+            tuple(Rate(date.fromisoformat(day), value) for day, value in payload["observations"]),
+            datetime.fromisoformat(payload["fetched_at"]), datetime.fromisoformat(payload["now"]),
+            payload["refresh_failed"],
+        )
+
+    async def clear_pending_report(self, subscription: Subscription) -> None:
+        async with self.connect() as db:
+            await db.execute(
+                "DELETE FROM exchange_report_progress WHERE bot_id=? AND group_id=? AND generation=?",
+                (subscription.bot_id, subscription.group_id, subscription.generation),
+            )
             await db.commit()
