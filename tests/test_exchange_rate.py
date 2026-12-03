@@ -281,7 +281,7 @@ class MemoryChartTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(data), 300_000)
         with Image.open(io.BytesIO(data)) as image:
             self.assertEqual(image.format, "PNG")
-            self.assertEqual(image.size, (1000, 560))
+            self.assertEqual(image.size, (1100, 680))
             image.load()
 
     async def test_empty_single_and_flat_windows_still_render_in_memory(self):
@@ -294,7 +294,7 @@ class MemoryChartTests(unittest.IsolatedAsyncioTestCase):
             snapshot = self.core.Snapshot("CFETS", observations, NOW, NOW)
             with Image.open(io.BytesIO(chart.render_chart(snapshot))) as image:
                 image.load()
-                self.assertEqual(image.size, (1000, 560))
+                self.assertEqual(image.size, (1100, 680))
 
     async def test_qq_delivery_uses_bytes_and_existing_active_message_limiter(self):
         delivery = importlib.import_module("nsy.plugins.exchange_rate.delivery")
@@ -312,9 +312,10 @@ class MemoryChartTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("nsy.qq_utils.active_message_limiter", ActiveMessageLimiter(0, 0)):
             await delivery.send_report(Bot(), "a", snapshot)
-        self.assertEqual(len(messages), 1)
-        self.assertIn("5.2000", messages[0].extract_plain_text())
-        attachment = messages[0]["file_image"][0]
+        self.assertEqual([message.type for message in messages], ["markdown", "file_image"])
+        self.assertIn("5.2000", messages[0].data["markdown"].content)
+        self.assertTrue(all(line.startswith("> ") for line in messages[0].data["markdown"].content.splitlines()))
+        attachment = messages[1]
         self.assertIsInstance(attachment.data["content"], bytes)
         with Image.open(io.BytesIO(attachment.data["content"])) as image:
             image.verify()
@@ -393,11 +394,11 @@ class ExchangeReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages, [])
 
 
-class QQAtomicDeliveryTests(unittest.IsolatedAsyncioTestCase):
+class QQMarkdownDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await ExchangeCacheTests.asyncSetUp(self)
 
-    async def test_adapter_upload_failure_never_posts_a_partial_text_report(self):
+    async def test_adapter_sends_markdown_separately_and_skips_it_on_image_retry(self):
         from types import SimpleNamespace
         from nonebot.adapters.qq import Bot as QQBot
         from nsy.plugins.exchange_rate.delivery import send_report
@@ -427,16 +428,28 @@ class QQAtomicDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 return await QQBot.send_to_group(self, **kwargs)
 
         bot = Bot()
+        reports = self.service_mod.ReportService(self.store, self.service)
+        subscription, _ = await reports.enable("bot", "a", NOW)
+
+        async def deliver():
+            return await send_report(
+                bot, "a", snapshot,
+                skip_text=await self.store.pending_snapshot(subscription) is not None,
+                on_text_sent=lambda: self.store.record_text_sent(subscription, snapshot),
+            )
+
         with patch("nsy.qq_utils.active_message_limiter", ActiveMessageLimiter(0, 0)):
             for _ in range(2):
                 with self.assertRaises(RuntimeError):
-                    await send_report(bot, "a", snapshot)
-            self.assertEqual(posts, [], "图片上传失败不得先发出正文")
+                    await deliver()
+            self.assertEqual(len(posts), 1, "图片失败重试不得重复已送达的 Markdown")
+            self.assertEqual(posts[0]["msg_type"], 2)
+            self.assertIn("5.2000", posts[0]["markdown"].content)
+            self.assertIsNone(posts[0]["media"], "Markdown 中不能混入会被忽略的图片")
             bot.fail_upload = False
-            await send_report(bot, "a", snapshot)
-        self.assertEqual(len(posts), 1)
-        self.assertEqual(posts[0]["msg_type"], 7)
-        self.assertIn("5.2000", posts[0]["content"])
+            await deliver()
+        self.assertEqual([post["msg_type"] for post in posts], [2, 7])
+        self.assertEqual(posts[1]["media"].file_info, "uploaded-image")
         self.assertIsInstance(uploads[0]["file_data"], bytes)
 
     async def test_manual_image_failure_provides_a_reply_instead_of_escaping_handler(self):
@@ -471,3 +484,191 @@ class QQAtomicDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await self.plugin.handle_exchange(Bot(), event, Message("查询"))
         self.assertEqual(len(replies), 1)
         self.assertIn("发送失败", replies[0].data["markdown"].content)
+
+
+class ExchangePresentationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await ExchangeCacheTests.asyncSetUp(self)
+
+    async def test_report_is_the_requested_five_lines_in_one_markdown_quote(self):
+        snapshot = self.core.Snapshot("CFETS", (
+            self.core.Rate(date(2026, 11, 27), 0.042013),
+            self.core.Rate(date(2026, 12, 3), 0.041668),
+        ), NOW, self.core.shanghai_now(NOW))
+        self.assertEqual(snapshot.render(), "  \n".join([
+            "> 💱 日元 / 人民币汇率",
+            "> 100 JPY = 4.1668 CNY",
+            "> 1 CNY = 23.9992 JPY",
+            "> 数据日期：2026-12-03（来源：Frankfurter / CFETS）",
+            "> 近 7 个自然日内可用记录变动：-0.82%（100 JPY 对应 CNY）",
+        ]))
+
+    async def test_chart_displays_jpy_per_cny_instead_of_cny_per_100_jpy(self):
+        from PIL import ImageDraw
+        from nsy.plugins.exchange_rate.chart import render_chart
+
+        snapshot = await self.service.get_snapshot(NOW)
+        labels = []
+        original = ImageDraw.ImageDraw.text
+
+        def record(draw, xy, text, *args, **kwargs):
+            labels.append(text)
+            return original(draw, xy, text, *args, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", record):
+            data = render_chart(snapshot)
+        self.assertIn("JPY per 1 CNY", labels)
+        self.assertIn("19.2308", labels)
+        self.assertIn("-7.69%", labels)
+        self.assertNotIn("5.2000", labels)
+        with Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.size, (1100, 680))
+
+    async def test_scheduled_markdown_is_not_resent_when_chart_retry_survives_restart(self):
+        from nsy.plugins.exchange_rate.delivery import send_report
+        from nsy.qq_utils import ActiveMessageLimiter
+
+        reports = self.service_mod.ReportService(self.store, self.service)
+        await reports.enable("bot", "a", NOW - timedelta(minutes=5))
+        sent = []
+
+        class Bot:
+            self_id = "bot"
+            image_fails = True
+
+            async def send_to_group(self, *, group_openid, message):
+                if message.type == "file_image" and self.image_fails:
+                    raise RuntimeError("QQ image upload failed")
+                sent.append(message)
+
+        bot = Bot()
+
+        def sender_for(service):
+            async def sender(subscription, snapshot):
+                return await send_report(
+                    bot, subscription.group_id, snapshot,
+                    guard=service.delivery_guard(subscription),
+                    skip_text=await service.store.pending_snapshot(subscription) is not None,
+                    on_text_sent=lambda: service.store.record_text_sent(subscription, snapshot),
+                )
+            return sender
+
+        with patch("nsy.qq_utils.active_message_limiter", ActiveMessageLimiter(0, 0)):
+            self.assertEqual(await reports.run_due(sender_for(reports), NOW), (0, 1))
+            self.assertEqual([segment.type for segment in sent], ["markdown"])
+            # 新对象模拟重启；同一日报窗口只续发原正文所对应的图表。
+            restarted_store = self.store_mod.ExchangeStore(self.path)
+            restarted_rates = self.service_mod.RateService(restarted_store, self.provider)
+            restarted = self.service_mod.ReportService(restarted_store, restarted_rates)
+            bot.image_fails = False
+            self.response = [{**OBSERVATIONS[-1], "date": "2026-12-04", "rate": 0.06}]
+            snapshots = []
+            actual_sender = sender_for(restarted)
+
+            async def resumed_sender(subscription, snapshot):
+                snapshots.append(snapshot)
+                return await actual_sender(subscription, snapshot)
+
+            self.assertEqual(await restarted.run_due(resumed_sender, NOW + timedelta(minutes=5)), (1, 0))
+        self.assertEqual([segment.type for segment in sent], ["markdown", "file_image"])
+        self.assertIn("5.2000", sent[0].data["markdown"].content)
+        self.assertEqual(snapshots[0].latest.rate, 0.052)
+        self.assertEqual(snapshots[0].now.date(), date(2026, 12, 3))
+        self.assertEqual(len(self.requests), 1, "续发不得重新请求汇率接口")
+        subscription = await restarted.store.get_subscription("bot", "a")
+        self.assertIsNone(await restarted.store.pending_snapshot(subscription))
+
+    async def test_quoted_markdown_preserves_all_five_visible_lines(self):
+        import markdown
+
+        snapshot = await self.service.get_snapshot(NOW)
+        html = markdown.markdown(snapshot.render())
+        self.assertIn("<blockquote>", html)
+        self.assertEqual(html.count("<br />"), 4)
+
+    async def test_old_database_upgrade_preserves_subscriptions_and_disable_clears_partial_report(self):
+        import aiosqlite
+
+        legacy_path = Path(self.tmp.name) / "legacy.sqlite3"
+        async with aiosqlite.connect(legacy_path) as db:
+            await db.execute("""
+                CREATE TABLE exchange_subscription (
+                    bot_id TEXT NOT NULL, group_id TEXT NOT NULL,
+                    generation TEXT NOT NULL, next_due REAL NOT NULL,
+                    PRIMARY KEY (bot_id, group_id)
+                )
+            """)
+            await db.execute("INSERT INTO exchange_subscription VALUES (?, ?, ?, ?)",
+                             ("bot", "a", "legacy-generation", NOW.timestamp()))
+            await db.commit()
+        upgraded = self.store_mod.ExchangeStore(legacy_path)
+        subscription = await upgraded.get_subscription("bot", "a")
+        self.assertEqual(subscription.generation, "legacy-generation")
+        self.assertEqual(subscription.next_due, NOW)
+        snapshot = await self.service.get_snapshot(NOW)
+        await upgraded.record_text_sent(subscription, snapshot)
+        self.assertEqual((await upgraded.pending_snapshot(subscription)).render(), snapshot.render())
+        await upgraded.disable("bot", "a")
+        self.assertIsNone(await upgraded.pending_snapshot(subscription))
+        self.assertIsNone(await upgraded.get_subscription("bot", "a"))
+
+
+class MarkdownRetryBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await ExchangeCacheTests.asyncSetUp(self)
+        self.reports = self.service_mod.ReportService(self.store, self.service)
+        from nsy.qq_utils import ActiveMessageLimiter
+        limiter = patch("nsy.qq_utils.active_message_limiter", ActiveMessageLimiter(0, 0))
+        limiter.start()
+        self.addCleanup(limiter.stop)
+        self.messages = []
+        self.image_fails = True
+
+    async def sender(self, subscription, snapshot):
+        from nsy.plugins.exchange_rate.delivery import send_report
+        owner = self
+
+        class Bot:
+            self_id = "bot"
+
+            async def send_to_group(self, *, group_openid, message):
+                if message.type == "file_image" and owner.image_fails:
+                    raise RuntimeError("QQ image upload failed")
+                owner.messages.append(message)
+
+        return await send_report(
+            Bot(), subscription.group_id, snapshot,
+            guard=self.reports.delivery_guard(subscription),
+            skip_text=await self.store.pending_snapshot(subscription) is not None,
+            on_text_sent=lambda: self.store.record_text_sent(subscription, snapshot),
+        )
+
+    async def test_cached_warning_remains_inside_the_five_line_quote(self):
+        from dataclasses import replace
+
+        snapshot = replace(await self.service.get_snapshot(NOW), refresh_failed=True)
+        lines = snapshot.render().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn("缓存", lines[3])
+        self.assertTrue(all(line.startswith("> ") for line in lines))
+
+    async def test_image_retry_before_noon_does_not_postpone_the_daily_report(self):
+        await self.reports.enable("bot", "a", NOW - timedelta(minutes=6))
+        self.assertEqual(await self.reports.run_due(self.sender, NOW - timedelta(minutes=1)), (0, 1))
+        self.assertEqual((await self.store.get_subscription("bot", "a")).next_due, NOW)
+
+    async def test_new_noon_replaces_failed_old_chart_without_blocking_the_new_daily_text(self):
+        await self.reports.enable("bot", "a", NOW - timedelta(minutes=5))
+        self.assertEqual(await self.reports.run_due(self.sender, NOW), (0, 1))
+        self.response = [{**OBSERVATIONS[-1], "date": "2026-12-04", "rate": 0.06}]
+        next_day = NOW + timedelta(days=1)
+        self.assertEqual(await self.reports.run_due(self.sender, next_day), (0, 1))
+        self.assertEqual([message.type for message in self.messages], ["markdown", "markdown"])
+        self.assertIn("5.2000", self.messages[0].data["markdown"].content)
+        self.assertIn("6.0000", self.messages[1].data["markdown"].content)
+        self.assertIn("2026-12-04", self.messages[1].data["markdown"].content)
+        self.image_fails = False
+        self.assertEqual(await self.reports.run_due(self.sender, next_day + timedelta(minutes=5)), (1, 0))
+        self.assertEqual([message.type for message in self.messages], ["markdown", "markdown", "file_image"])
+        self.assertEqual((await self.store.get_subscription("bot", "a")).next_due, NOW + timedelta(days=2))
+        self.assertEqual(len(self.requests), 2)

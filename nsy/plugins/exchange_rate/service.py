@@ -98,18 +98,27 @@ class ReportService:
                 if current != subscription:
                     continue
                 try:
-                    if snapshot is None:
-                        snapshot = await self.rates.get_snapshot(now)
-                    delivered = await sender(subscription, snapshot)
+                    report_snapshot = await self.store.pending_snapshot(subscription)
+                    expired = report_snapshot is not None and now >= next_noon(report_snapshot.now)
+                    if report_snapshot is None or expired:
+                        if snapshot is None:
+                            snapshot = await self.rates.get_snapshot(now)
+                        report_snapshot = snapshot
+                        # 新中午用新日报替代旧的待发图，图片长期故障也不能阻塞每日正文。
+                        if expired:
+                            await self.store.clear_pending_report(subscription)
+                    delivered = await sender(subscription, report_snapshot)
                 except Exception as exc:
                     failed += 1
-                    await self.store.advance(
-                        subscription, shanghai_now(fixed_now) + timedelta(minutes=5),
-                    )
-                    logger.warning(f"汇率推送失败，群 {subscription.group_id}，5 分钟后重试：{type(exc).__name__}")
+                    retry_now = shanghai_now(fixed_now)
+                    retry_due = min(retry_now + timedelta(minutes=5), next_noon(retry_now))
+                    await self.store.advance(subscription, retry_due)
+                    logger.warning(f"汇率推送失败，群 {subscription.group_id}，{retry_due:%H:%M:%S} 重试：{type(exc).__name__}")
                 else:
                     if delivered is False:
                         continue
-                    await self.store.advance(subscription, next_noon(shanghai_now(fixed_now)))
+                    await self.store.advance(
+                        subscription, next_noon(report_snapshot.now), completed=True,
+                    )
                     sent += 1
             return sent, failed
