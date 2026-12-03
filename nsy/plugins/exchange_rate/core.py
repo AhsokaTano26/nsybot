@@ -30,7 +30,7 @@ class RateUnavailable(ValueError):
 @dataclass(frozen=True)
 class Rate:
     date: date
-    # 始终是 1 JPY 对应的 CNY，展示时按 100 JPY 换算。
+    # 缓存始终是 1 JPY 对应的 CNY；正文与图表各自明确展示方向。
     rate: float
 
 
@@ -61,13 +61,14 @@ class Snapshot:
 
     def render(self) -> str:
         rate = self.latest
+        source = f"来源：Frankfurter / {self.provider}"
+        if self.refresh_failed:
+            source += "；更新失败，使用本地缓存"
         lines = [
-            "# 💱 日元 / 人民币汇率",
-            f"**100 JPY = {rate.rate * 100:.4f} CNY**",
+            "💱 日元 / 人民币汇率",
+            f"100 JPY = {rate.rate * 100:.4f} CNY",
             f"1 CNY = {1 / rate.rate:.4f} JPY",
-            f"数据日期：{rate.date.isoformat()}（日频参考汇率，非实时成交价）",
-            f"来源：Frankfurter / {self.provider}",
-            f"缓存更新：{self.fetched_at:%Y-%m-%d %H:%M}（北京时间）",
+            f"数据日期：{rate.date.isoformat()}（{source}）",
         ]
         if len(self.history) >= 2:
             first, last = self.history[0], self.history[-1]
@@ -75,9 +76,5 @@ class Snapshot:
             lines.append(f"近 7 个自然日内可用记录变动：{delta:+.2f}%（100 JPY 对应 CNY）")
         else:
             lines.append("近 7 个自然日可用记录不足两条，暂不计算变动。")
-        lines.append("图表仅标记实际发布记录，周末、节假日或未发布日期不补造汇率。")
-        if self.refresh_failed:
-            lines.append("⚠️ 本次接口更新失败，使用本地缓存；30 分钟内不重复请求。")
-        elif rate.date < self.now.date():
-            lines.append("当前展示最新可用数据，请留意上述数据日期。")
-        return "\n\n".join(lines)
+        # 显式硬换行，避免 Markdown 将引用框中的五行合并成一段。
+        return "  \n".join(f"> {line}" for line in lines)

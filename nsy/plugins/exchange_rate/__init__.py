@@ -62,6 +62,8 @@ async def run_exchange_reports() -> None:
         return await send_report(
             get_bot(subscription.bot_id), subscription.group_id, snapshot,
             guard=reports.delivery_guard(subscription),
+            skip_text=await reports.store.pending_snapshot(subscription) is not None,
+            on_text_sent=lambda: reports.store.record_text_sent(subscription, snapshot),
         )
 
     try:
