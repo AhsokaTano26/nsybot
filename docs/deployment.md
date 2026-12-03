@@ -66,6 +66,9 @@ docker compose up -d
 | `TARGET_GROUP_OPENID` | 可选的运维通知群 OpenID |
 | `UT_URL` | Twitter 采集的 Uptime Kuma Push URL；通知渠道在 Kuma 配置，心跳间隔需覆盖采集间隔及一轮耗时 |
 | `BIRTHDAY_REMINDER_ENABLED` | 生日定时提醒开关，默认 `true` |
+| `EXCHANGE_RATE_REMINDER_ENABLED` | 汇率定时推送总开关，默认 `true`，仍需群内 `汇率 开启` |
+| `EXCHANGE_RATE_DB_PATH` | 汇率 SQLite 缓存与群计划，默认 `data/exchange_rate.sqlite3` |
+| `EXCHANGE_RATE_PROVIDER` | 汇率固定来源，默认 `CFETS`，也可选择 `ECB` |
 | `RSS_IMAGE_SYNC_ENABLED` | 内部图片 API 开关，默认 `false` |
 | `RSS_IMAGE_SYNC_TOKEN` | API 独立 Bearer Token；启用时不能为空 |
 
