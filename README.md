@@ -1,6 +1,6 @@
 # nsybot
 
-基于 NoneBot2 的 QQ 官方机器人，将 RSS 更新推送到群聊，并提供生日提醒。
+基于 NoneBot2 的 QQ 官方机器人，将 RSS 更新推送到群聊，并提供生日提醒与日元汇率日报。
 
 [快速开始](#快速开始) · [使用文档](#文档) · [Docker 镜像](https://hub.docker.com/r/tano26/nsybot/tags)
 
@@ -11,6 +11,7 @@
 - **中文翻译**：默认使用 DeepSeek，文章与翻译结果本地缓存。
 - **内部图片同步**：完整缓存已采集的 RSS 条目，无群订阅的账号也持续更新；供同一 VPS 上独立部署的 aiaibot 通过 Token 鉴权与游标分页拉取图片元数据。
 - **生日提醒**：按标签订阅，每天北京时间 23:00 提醒手动修改或恢复群名称，并给出完整建议昵称；超管可引用富文本发送生日语录到其他生日订阅群。
+- **日元汇率**：各群独立开关，5 分钟后首报，此后每天北京时间 12:00 发送 JPY-CNY 汇率及近 7 日图表；SQLite 共用缓存，图表仅在内存生成，也可单次查询。
 
 ## 快速开始
 
@@ -43,6 +44,7 @@ docker compose logs -f nonebot
 | [性能与资源预算](docs/performance.md) | 20 分钟采集、300 MB 容器限制、业务状态与验证方法 |
 | [内部图片同步 API](docs/image-sync.md) | 全量缓存、增量与历史拉取、Token 鉴权及 Docker 内网接入 |
 | [生日提醒](docs/birthday.md) | 启用、订阅、昵称格式与提醒规则 |
+| [日元汇率](docs/exchange-rate.md) | 群开关、单次查询、中午日报与 SQLite 缓存 |
 | [生日数据导入](docs/birthday-import-commands.md) | 批量导入命令与关联标签 |
 | [生日数据核查](docs/birthday-data-audit.md) | 角色与声优生日的核查结果和来源 |
 
