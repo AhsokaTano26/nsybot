@@ -1,5 +1,5 @@
 {
-  "verified_date": "2026-11-21",
+  "verified_date": "2026-12-28",
   "status": "ship",
   "target": "software documentation",
   "font": "Songti SC (宋体-简), with SimSun / Noto Serif CJK SC fallback",
@@ -9,8 +9,8 @@
     {
       "svg": "01-overview.svg",
       "png": "01-overview.png",
-      "svg_sha256": "5e3b6914a2f3777f0aa313e118676680c35d38084d327be60246844666b9be74",
-      "png_sha256": "79fffd00778608370ec1f1ed83a16a8cd1137339ca8c4eea77850fce7062d1d9",
+      "svg_sha256": "f0c6a736bfab5fedbfe755ccdb3d6b4d169632f95a33b6f491d2c159ab31a981",
+      "png_sha256": "6ffa748e2f0e1a80699def30f3b2e55fd1a9dee8351e9c37dde7a3d5ba337d57",
       "labels_checked": 61,
       "minimum_text_pt": 9.75,
       "palette_findings": 0,
@@ -19,8 +19,8 @@
     {
       "svg": "02-collection-state.svg",
       "png": "02-collection-state.png",
-      "svg_sha256": "a42b4b83a778e596527dd0e799d72f7f0dbd9485759405c2819c0048cf208605",
-      "png_sha256": "6c74e0e1ce3d3d092b104679365132e87c5353a4d880bc45766d8f4ed68ae801",
+      "svg_sha256": "f24af973e9d59e517a123a58d4a514d6d1363d63052ae3b2b5ac91913ec21851",
+      "png_sha256": "4da66d8405c55805e9b91ffdd10a26b7fe1cb18c11b0080249d6af941bc969f1",
       "labels_checked": 43,
       "minimum_text_pt": 9.75,
       "palette_findings": 0,
@@ -69,5 +69,5 @@
   ],
   "labels_checked": 282,
   "minimum_text_pt": 9.75,
-  "visual_review": "All six final Songti PNGs inspected; no reported clipping or routing ambiguity; state and dataflow semantics cross-checked against source."
+  "visual_review": "Reviewed all six rendered diagrams. The first two show X load balancing, failover, and separate QQ and Kuma reporting. No clipped labels or ambiguous routing found."
 }

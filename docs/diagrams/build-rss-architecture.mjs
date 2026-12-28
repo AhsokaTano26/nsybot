@@ -100,11 +100,11 @@ class Diagram {
 function overview() {
   const d=new Diagram(1,'01-overview','全账户采集，两条消费路径','订阅决定 QQ 投递范围；已采集的全部条目进入缓存与补偿流程。',1010);
   const u=d.card('accounts',48,192,280,132,'INPUT / USER + PLANTFORM','账户与平台列表',['无群订阅也参与采集','账号之间保留 5–15 秒间隔'],'teal');
-  const c=d.card('collector',420,192,280,132,'COLLECT / 20 MIN','统一 RSS 采集',['启动即执行，之后每 20 分钟','主源失败后尝试备用 RSSHub']);
-  const h=d.card('rsshub',792,192,280,132,'EXTERNAL / RSSHUB','主源与备用源',['同一账号每轮复用一份响应','返回有限的近期 RSS 窗口'],'purple');
+  const c=d.card('collector',420,192,280,132,'COLLECT / 20 MIN','统一 RSS 采集',['启动即执行，之后每 20 分钟','X 请求在实例间轮询']);
+  const h=d.card('rsshub',792,192,280,132,'EXTERNAL / RSSHUB','RSSHub 实例',['其他平台优先使用主实例','返回有限的近期 RSS 窗口'],'purple');
   const snap=d.card('window',48,398,280,132,'STORE / RSS_FEED_CACHE','最近一次有效窗口',['按账号保存 entries 与 digest','抓取失败不覆盖旧快照'],'teal');
   const q=d.card('queue',420,398,280,132,'STORE / RSS_INGEST_QUEUE','先落原始条目队列',['只为缺失或损坏缓存排队','后台补偿不再抓取 RSS'],'amber');
-  const state=d.card('source',792,398,280,132,'HEALTH / TWITTER','链路状态与待通知队列',['退避跨重启保留','独立上报 Uptime Kuma'],'purple');
+  const state=d.card('source',792,398,280,132,'HEALTH / TWITTER','实例与整体状态',['单台故障、恢复报 QQ 运维群','整体可用性上报 Kuma'],'purple');
   const sub=d.card('subscriptions',48,604,280,132,'POLICY / SUBSCRIBE + CONFIG','群订阅与群设置',['决定发送给谁、发最近几篇','不决定是否采集或存库'],'teal');
   const db=d.card('content',420,604,280,132,'STORE / CONTENT + IMAGE SYNC','历史正文与图片索引',['正文与图片 URL 持久化','索引按首次图片文章入库递增'],'teal');
   const api=d.card('api',792,604,280,132,'READ ONLY / FASTAPI','内部图片增量 API',['Bearer Token + seq 游标','只读元数据，不抓取、不发 QQ']);
@@ -131,19 +131,19 @@ function collection() {
   const u=d.card('unobserved',48,224,280,132,'UNOBSERVED','本轮尚无有效观测',['每轮重新创建','账号级错误保持状态、清计数']);
   const a=d.card('available',420,224,280,132,'AVAILABLE','本轮已有有效响应',['有效空窗口也算成功','成功时清连续故障计数'],'teal');
   const f=d.card('failing',48,480,280,132,'FAILING','暂未成功，累计全源故障',['低于阈值时继续下一个账号','本轮结束仍失败则记下线'],'amber');
-  const p=d.card('paused',792,480,280,132,'PAUSED','暂停本轮剩余 Twitter',['429 / 全源限流立即触发','或连续全源故障达到阈值'],'red');
+  const p=d.card('paused',792,480,280,132,'PAUSED','暂停本轮剩余 X 账号',['无可用实例或全源失败限流','或连续全源故障达到阈值'],'red');
   d.band(792,224,280,132,'已成功后的少量故障',['状态仍为 AVAILABLE','连续计数累加，到阈值暂停'],'teal');
   d.edge(u,'E',a,'W',{label:'有效响应',at:[374,278],tone:'teal'});
   d.edge(u,'S',f,'N',{label:['全源故障','未达阈值'],at:[188,401],tone:'amber'});
   d.edge(f,'E',a,'W',{via:[[376,546],[376,290]],label:'恢复',at:[376,413],tone:'teal'});
-  d.edge(f,'E',p,'W',{label:'连续故障达到阈值 / 限流',at:[560,534],tone:'red'});
-  d.edge(a,'S',p,'N',{via:[[560,402],[932,402]],label:'达到阈值 / 限流',at:[746,390],tone:'red'});
-  d.edge(u,'N',p,'E',{via:[[188,183],[1096,183],[1096,546]],label:'首次即全源限流：立即暂停',at:[702,177],tone:'red'});
-  d.band(48,686,640,146,'每个 RSSHub 实例：首次请求 + 3 次指数退避',['请求 → 等 2 秒 → 重试 → 等 4 秒 → 重试 → 等 8 秒 → 重试','仍失败则切备用；更长 Retry-After 可直接冷却并切源','资源超限直接切源；格式或网络错误保留正常重试'],'blue');
-  const next=d.card('next-round',792,686,280,156,'PERSIST / NEXT ROUND','保存全局暂停截止时间',['默认至少退避 900 秒','到期后的下一次采集再探测','其他平台仍继续采集'],'purple');
+  d.edge(f,'E',p,'W',{label:'达到阈值 / 限流 / 无可用实例',at:[560,534],tone:'red'});
+  d.edge(a,'S',p,'N',{via:[[560,402],[932,402]],label:'达到阈值 / 限流 / 无可用实例',at:[746,390],tone:'red'});
+  d.edge(u,'N',p,'E',{via:[[188,183],[1096,183],[1096,546]],label:'无可用实例或全源限流时立即暂停',at:[702,177],tone:'red'});
+  d.band(48,686,640,146,'X 在可调度实例间轮询，手动与自动查询共用进度',['普通故障最多重试 3 次后切源，连续 3 次耗尽重试后隔离','鉴权被拒、限流或 Retry-After 超过 30 秒时立即隔离并切源','冷却到期后放行一次真实查询，成功后恢复轮询'],'blue');
+  const next=d.card('next-round',792,686,280,156,'PERSIST / NEXT ROUND','保存全局暂停截止时间',['默认冷却 900 秒','到期后的下一次采集再探测','其他平台仍继续采集'],'purple');
   d.edge(p,'S',next,'N',{label:'记录 down 观测',at:[932,651],tone:'red'});
-  d.band(48,874,1024,102,'两个层次的冷却，各自负责不同范围',['实例路由冷却在内存中；Twitter 全局 retry_at 持久化。暂停不创建账号级抓取重试队列。'],'amber');
-  d.footer('默认连续故障阈值 = 3。单账号 400 / 404 / 410、资源超限优先按账号错误处理，不据此判定全局下线。');d.save();
+  d.band(48,874,1024,102,'实例状态和整体退避分别保存，重启后继续生效',['全部隔离时以最早可探测的实例为准。QQ 运维群接收实例故障与恢复报告，Kuma 跟踪整体状态。'],'amber');
+  d.footer('目标账号私密、已删除或响应超过资源预算时，跳过该目标的同实例重试，继续尝试其他实例。');d.save();
 }
 
 function ingest() {

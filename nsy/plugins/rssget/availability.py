@@ -2,18 +2,19 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from .models import RSSSourceNotice, RSSSourceStatus
 from .state_machines import source_health_transition
 
 
 class FeedUnavailable(Exception):
-    def __init__(self, *, rate_limited=False, retry_after=0, global_failure=True):
+    def __init__(self, *, rate_limited=False, retry_after=0, global_failure=True, exhausted=False):
         super().__init__("RSS 所有源均不可用")
         self.rate_limited = rate_limited
         self.retry_after = retry_after
         self.global_failure = global_failure
+        self.exhausted = exhausted
 
 
 def utc_now():
@@ -29,6 +30,15 @@ class SourceHealthManager:
     async def retry_at(session):
         state = await session.get(RSSSourceStatus, "twitter")
         return state.retry_at if state else None
+
+    @staticmethod
+    async def allow_earlier_probe(session, when):
+        """维护结束后可提前探测，仍需真实采集成功才能标记上线。"""
+        await session.execute(update(RSSSourceStatus).where(
+            RSSSourceStatus.source == "twitter",
+            RSSSourceStatus.available.is_(False),
+            RSSSourceStatus.retry_at > when,
+        ).values(retry_at=when))
 
     @staticmethod
     async def observe(session, available, *, notify, cooldown=0):

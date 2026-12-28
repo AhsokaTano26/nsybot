@@ -84,6 +84,20 @@ class RSSResourceBoundsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.get("error"))
         self.assertFalse(result.get("resource_limited"), "坏编码属于源故障，不能绕过重试和链路故障检测")
 
+    async def test_error_body_read_failure_preserves_rejection_and_retry_after(self):
+        class BrokenBody(Chunks):
+            async def __aiter__(self):
+                yield b"partial response"
+                raise httpx.ReadTimeout("error body unavailable")
+
+        for status in (401, 429, 503):
+            with self.subTest(status=status):
+                stream = BrokenBody([])
+                result = await self.fetch(stream, {"Retry-After": "2400"}, status=status)
+                self.assertEqual(result.get("status_code"), status)
+                self.assertEqual(result.get("retry_after"), 2400)
+                self.assertTrue(stream.closed)
+
     async def test_invalid_error_compression_preserves_rate_limit_and_retry_after(self):
         result = await self.fetch(Chunks([b'broken']), {
             'Content-Encoding': 'br', 'Retry-After': '3600',

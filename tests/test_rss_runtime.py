@@ -4,6 +4,7 @@ import json
 import asyncio
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import AsyncMock, patch
@@ -12,6 +13,22 @@ import httpx
 from openai import AsyncOpenAI
 
 from rss_test_support import load_rss_plugin
+
+
+@asynccontextmanager
+async def rsshub_pool(respond, backups=("https://b.invalid", "https://c.invalid")):
+    """保留真实请求、解析和冷却逻辑，只替换外部 HTTP 服务。"""
+    from nsy.plugins.rssget import functions
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with patch.object(functions.NetworkManager, "get_client", return_value=client), patch.object(
+            functions.config, "rsshub_host", "https://a.invalid",
+        ), patch.object(functions.config, "rsshub_host_back", list(backups)):
+            yield functions.rss_get()
+
+
+def empty_feed():
+    return httpx.Response(200, text='<rss version="2.0"><channel><title>有效空窗口</title></channel></rss>')
 
 
 class RSSRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -30,6 +47,257 @@ class RSSRuntimeTests(unittest.IsolatedAsyncioTestCase):
         patcher = patch.object(functions.NetworkManager, "_rss_backoffs", {}, create=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    async def test_twitter_rotates_by_platform_or_route_without_counting_other_platforms(self):
+        hosts = []
+
+        def respond(request):
+            hosts.append(request.url.host)
+            return empty_feed()
+
+        async with rsshub_pool(respond) as collector:
+            for platform, route in [
+                ("X", "/custom/"), ("bilibili", "/bilibili/user/"),
+                ("Twitter", "/custom/"), ("custom", "/twitter/user/"),
+                ("bilibili", "/bilibili/user/"), ("x", "/custom/"),
+            ]:
+                await collector._fetch_user_feed("same-account", route, platform)
+        self.assertEqual(hosts, ["a.invalid", "a.invalid", "b.invalid", "c.invalid", "a.invalid", "a.invalid"])
+
+    async def test_twitter_ignores_blank_and_duplicate_hosts_but_keeps_base_paths(self):
+        urls = []
+
+        def respond(request):
+            urls.append(str(request.url))
+            return empty_feed()
+
+        backups = ["", " https://a.invalid/ ", "https://b.invalid/rss/", "https://b.invalid/rss"]
+        async with rsshub_pool(respond, backups) as collector:
+            for user in ("u1", "u2", "u3"):
+                await collector._fetch_user_feed(user, "/twitter/user/", "twitter")
+        self.assertEqual(urls, [
+            "https://a.invalid/twitter/user/u1", "https://b.invalid/rss/twitter/user/u2",
+            "https://a.invalid/twitter/user/u3",
+        ])
+
+    async def test_twitter_cooling_host_does_not_double_the_next_hosts_load(self):
+        from nsy.plugins.rssget import functions
+
+        hosts = []
+        now = datetime(2026, 12, 28)
+
+        def respond(request):
+            hosts.append(request.url.host)
+            if len(hosts) == 1:
+                return httpx.Response(429, headers={"Retry-After": "3600"})
+            return empty_feed()
+
+        async with rsshub_pool(respond) as collector:
+            with patch.object(functions, "utc_now", side_effect=lambda: now):
+                for i in range(6):
+                    await collector._fetch_user_feed(str(i), "/twitter/user/", "twitter")
+                self.assertEqual(hosts, ["a.invalid"] + ["b.invalid", "c.invalid"] * 3)
+                now += timedelta(hours=1)
+                for i in range(3):
+                    await collector._fetch_user_feed(str(i), "/twitter/user/", "twitter")
+        self.assertEqual(hosts[-3:], ["a.invalid", "b.invalid", "c.invalid"])
+
+    async def test_concurrent_twitter_queries_reserve_hosts_before_io_and_share_failover(self):
+        first_started, release_first = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def respond(request):
+            requests.append((request.url.host, request.url.path))
+            if len(requests) == 1:
+                first_started.set()
+                await release_first.wait()
+                return httpx.Response(503, headers={"Retry-After": "120"})
+            return empty_feed()
+
+        async with rsshub_pool(respond) as collector:
+            first = asyncio.create_task(collector._fetch_user_feed("first", "/twitter/user/", "twitter"))
+            try:
+                await asyncio.wait_for(first_started.wait(), 2)
+                await asyncio.wait_for(collector._fetch_user_feed("second", "/twitter/user/", "twitter"), 2)
+            finally:
+                release_first.set()
+                await first
+        self.assertEqual(requests, [
+            ("a.invalid", "/twitter/user/first"), ("b.invalid", "/twitter/user/second"),
+            ("c.invalid", "/twitter/user/first"),
+        ])
+
+    async def test_twitter_rejected_source_fails_over_once_and_is_skipped_across_x_routes(self):
+        from nsy.plugins.rssget import functions
+
+        for status, message in ((401, "Unauthorized"), (403, "Forbidden"),
+                                (502, "Invalid or expired token."), (429, "Too Many Requests"),
+                                (400, "Could not authenticate you."), (500, "Request failed with status code 401"),
+                                (200, "<html><body>Session expired</body></html>")):
+            hosts = []
+
+            def respond(request):
+                hosts.append(request.url.host)
+                if request.url.host == "a.invalid" and "/bilibili/" not in request.url.path:
+                    return httpx.Response(status, text=message)
+                return empty_feed()
+
+            with self.subTest(status=status), patch.object(functions.NetworkManager, "_rss_backoffs", {}), patch.object(
+                functions.asyncio, "sleep", AsyncMock(),
+            ):
+                async with rsshub_pool(respond) as collector:
+                    for i in range(4):
+                        await collector._fetch_user_feed(str(i), "/twitter/user/" if not i else "/custom/", "X")
+                    await collector._fetch_user_feed("other", "/bilibili/user/", "bilibili")
+                self.assertEqual(hosts, ["a.invalid", "b.invalid", "c.invalid", "b.invalid", "c.invalid", "a.invalid"])
+
+    async def test_x_feed_content_is_not_treated_as_a_login_error(self):
+        def respond(request):
+            return httpx.Response(200, text='<rss version="2.0"><channel><title>Session expired</title>'
+                                  '<item><title>401 Unauthorized</title></item></channel></rss>')
+
+        async with rsshub_pool(respond, []) as collector:
+            feed = await collector._fetch_user_feed("ok", "/twitter/user/", "X")
+            self.assertEqual(len(feed["entries"]), 1)
+            self.assertIsNone(collector.hubs.nodes[0].retry_at)
+
+    async def test_private_twitter_target_does_not_quarantine_its_source(self):
+        from nsy.plugins.rssget import functions
+
+        queries = []
+
+        def respond(request):
+            queries.append((request.url.host, request.url.path))
+            if request.url.path.endswith("/private"):
+                return httpx.Response(403, text="This user's tweets are protected")
+            return empty_feed()
+
+        async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+            with patch.object(functions.asyncio, "sleep", AsyncMock()), self.assertRaises(self.rss.FeedUnavailable) as exc:
+                await collector._fetch_user_feed("private", "/twitter/user/", "Twitter")
+            self.assertFalse(exc.exception.global_failure)
+            await collector._fetch_user_feed("public", "/twitter/user/", "Twitter")
+        self.assertEqual(queries[-1], ("a.invalid", "/twitter/user/public"))
+
+    async def test_twitter_service_errors_trip_after_retry_budget_then_only_one_probe_can_run(self):
+        from nsy.plugins.rssget import functions
+
+        now = datetime(2026, 12, 28)
+        probing, release = asyncio.Event(), asyncio.Event()
+        hosts = []
+
+        async def respond(request):
+            hosts.append(request.url.host)
+            if request.url.host == "a.invalid":
+                if now.hour == 0:
+                    return httpx.Response(503, text="unavailable")
+                probing.set()
+                await release.wait()
+            return empty_feed()
+
+        async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+            with (
+                patch.object(functions, "utc_now", side_effect=lambda: now),
+                patch.object(functions.asyncio, "sleep", AsyncMock()),
+            ):
+                for i in range(5):
+                    await collector._fetch_user_feed(str(i), "/twitter/user/", "twitter")
+                self.assertEqual(hosts.count("a.invalid"), 12, "三次完整失败后应暂停，不能一直重试故障源")
+                self.assertEqual(hosts.count("b.invalid"), 5)
+                now += timedelta(hours=1)
+                first = asyncio.create_task(collector._fetch_user_feed("probe", "/twitter/user/", "twitter"))
+                try:
+                    await asyncio.wait_for(probing.wait(), 2)
+                    for i in range(3):
+                        await asyncio.wait_for(collector._fetch_user_feed(str(i), "/twitter/user/", "twitter"), 2)
+                    self.assertEqual(hosts[-4:], ["a.invalid"] + ["b.invalid"] * 3)
+                finally:
+                    release.set()
+                    await first
+                for i in range(4):
+                    await collector._fetch_user_feed(str(i), "/twitter/user/", "twitter")
+                self.assertEqual(hosts[-4:].count("a.invalid"), 2)
+
+    async def test_x_retry_stops_if_another_query_isolates_the_same_hub(self):
+        from nsy.plugins.rssget import functions
+
+        attempts = []
+
+        def respond(request):
+            attempts.append((request.url.host, request.url.path))
+            if request.url.host == "b.invalid":
+                return empty_feed()
+            return httpx.Response(401 if request.url.path.endswith("/deny") else 503)
+
+        async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+            async def while_retrying(delay):
+                if len(attempts) == 1:
+                    await collector._fetch_user_feed("next", "/twitter/user/", "X")
+                    await collector._fetch_user_feed("deny", "/other/", "X")
+
+            with patch.object(functions.asyncio, "sleep", while_retrying):
+                await collector._fetch_user_feed("slow", "/twitter/user/", "X")
+        self.assertEqual(attempts, [
+            ("a.invalid", "/twitter/user/slow"), ("b.invalid", "/twitter/user/next"),
+            ("a.invalid", "/other/deny"), ("b.invalid", "/other/deny"), ("b.invalid", "/twitter/user/slow"),
+        ])
+
+    async def test_x_cancelled_probe_releases_the_only_slot(self):
+        from nsy.plugins.rssget import functions
+
+        now = datetime(2026, 12, 28)
+        started = asyncio.Event()
+
+        async def respond(request):
+            if request.url.path.endswith("/fail"):
+                return httpx.Response(401)
+            if request.url.path.endswith("/probe"):
+                started.set()
+                await asyncio.Event().wait()
+            return empty_feed()
+
+        async with rsshub_pool(respond, []) as collector:
+            with patch.object(functions, "utc_now", side_effect=lambda: now):
+                with self.assertRaises(self.rss.FeedUnavailable):
+                    await collector._fetch_user_feed("fail", "/twitter/user/", "X")
+                now += timedelta(hours=1)
+                probe = asyncio.create_task(collector._fetch_user_feed("probe", "/twitter/user/", "X"))
+                await asyncio.wait_for(started.wait(), 2)
+                probe.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await probe
+                result = await collector._fetch_user_feed("retry", "/twitter/user/", "X")
+                self.assertTrue(result.get("version"))
+                self.assertEqual(collector.hubs.nodes[0].active, 0)
+
+    async def test_late_success_cannot_revive_a_newly_rejected_twitter_source(self):
+        from nsy.plugins.rssget import functions
+
+        started, release = asyncio.Event(), asyncio.Event()
+        hosts = []
+
+        async def respond(request):
+            hosts.append(request.url.host)
+            if request.url.path.endswith("/slow"):
+                started.set()
+                await release.wait()
+            elif request.url.host == "a.invalid":
+                return httpx.Response(401)
+            return empty_feed()
+
+        async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+            with patch.object(functions.asyncio, "sleep", AsyncMock()):
+                slow = asyncio.create_task(collector._fetch_user_feed("slow", "/twitter/user/", "X"))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    await collector._fetch_user_feed("normal", "/twitter/user/", "X")
+                    await collector._fetch_user_feed("rejected", "/twitter/user/", "X")
+                finally:
+                    release.set()
+                    await slow
+                for i in range(3):
+                    await collector._fetch_user_feed(str(i), "/twitter/user/", "X")
+        self.assertEqual(hosts.count("a.invalid"), 2)
 
     async def test_primary_retries_three_times_before_trying_backup(self):
         from nsy.plugins.rssget import functions
@@ -144,6 +412,41 @@ class RSSRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 bili = await functions.fetch_feed("https://shared.invalid/rsshub/bilibili/user/account")
         self.assertEqual(paths, ["/rsshub/twitter/user/account", "/rsshub/bilibili/user/account"])
         self.assertTrue(bili.get("version"))
+
+    async def test_query_routes_on_same_host_keep_x_and_other_platform_cooldowns_separate(self):
+        from nsy.plugins.rssget import functions
+
+        for first, second in (("X", "news"), ("news", "X")):
+            with self.subTest(first=first), patch.object(functions.NetworkManager, "_rss_backoffs", {}):
+                visits = []
+
+                def respond(request):
+                    visits.append((request.url.host, request.url.path))
+                    if request.url.host == "a.invalid" and request.url.path == f"/{first}":
+                        return httpx.Response(503, headers={"Retry-After": "3600"})
+                    return empty_feed()
+
+                async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+                    await collector._fetch_user_feed("one", f"/{first}?uid=", first)
+                    await collector._fetch_user_feed("two", f"/{second}?uid=", second)
+                self.assertEqual(visits, [
+                    ("a.invalid", f"/{first}"), ("b.invalid", f"/{first}"), ("a.invalid", f"/{second}"),
+                ])
+
+    async def test_explicit_429_honors_retry_after_even_with_mixed_error_text(self):
+        hosts = []
+
+        def respond(request):
+            hosts.append(request.url.host)
+            if request.url.host == "a.invalid":
+                return httpx.Response(429, text="Too many requests. User not found.",
+                                      headers={"Retry-After": "3600"})
+            return empty_feed()
+
+        async with rsshub_pool(respond, ["https://b.invalid"]) as collector:
+            await collector._fetch_user_feed("first", "/twitter/user/", "X")
+            await collector._fetch_user_feed("second", "/custom/", "X")
+        self.assertEqual(hosts, ["a.invalid", "b.invalid", "b.invalid"])
 
     async def test_retry_respects_cooldown_learned_while_waiting(self):
         from nsy.plugins.rssget import functions
@@ -266,9 +569,13 @@ class RSSRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 Config(rss_twitter_cooldown=value)
             with self.subTest(twitter_threshold=value), self.assertRaises(ValueError):
                 Config(rss_twitter_failure_threshold=value)
+            with self.subTest(hub_threshold=value), self.assertRaises(ValueError):
+                Config(rss_twitter_hub_failure_threshold=value)
             for field in ("rss_ingest_retry_interval", "rss_ingest_retry_batch", "rss_fetch_retry_base"):
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     Config(**{field: value})
+        with self.assertRaises(ValueError):
+            Config(rss_twitter_hub_failure_threshold=21)
 
     async def test_retry_after_http_date_and_invalid_header(self):
         from nsy.plugins.rssget import functions

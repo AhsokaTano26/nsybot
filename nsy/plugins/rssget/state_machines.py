@@ -30,6 +30,7 @@ class SourceOutcome(Enum):
     ACCOUNT_FAILURE = "account_failure"
     UNAVAILABLE = "unavailable"
     RATE_LIMITED = "rate_limited"
+    EXHAUSTED = "exhausted"
 
 
 class SourceObservation(Enum):
@@ -73,6 +74,12 @@ def source_round_transition(state: SourceRound, outcome: SourceOutcome, *, thres
     if outcome is SourceOutcome.ACCOUNT_FAILURE:
         return SourceRoundTransition(SourceRound(state.status, 0, longest))
     failures = state.consecutive_failures + 1
+    if outcome is SourceOutcome.EXHAUSTED:
+        # 旧的长等待只归属于相应实例。池内最早可探测的实例决定整轮恢复时间。
+        wait = retry_after or cooldown
+        return SourceRoundTransition(
+            SourceRound(SourceRoundStatus.PAUSED, failures, wait), SourceObservation.UNAVAILABLE, wait,
+        )
     if outcome is SourceOutcome.RATE_LIMITED or failures >= threshold:
         return SourceRoundTransition(
             SourceRound(SourceRoundStatus.PAUSED, failures, longest),

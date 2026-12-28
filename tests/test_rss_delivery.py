@@ -80,6 +80,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.rss, "_collection_lock", asyncio.Lock()),
             patch.object(self.rss, "_delivery_cache", {}, create=True),
             patch.object(self.rss, "_source_notice_lock", asyncio.Lock(), create=True),
+            patch.object(self.rss, "_hub_notice_lock", asyncio.Lock(), create=True),
             patch.object(functions, "_msg_semaphore", asyncio.Semaphore(3)),
             patch.object(self.rss, "get_session", self.sessions),
             patch.object(functions, "get_session", self.sessions),
@@ -88,7 +89,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(update_text, "_stage_lock", asyncio.Lock(), create=True),
             patch.object(self.rss, "get_bot", return_value=self.bot),
             patch.object(functions, "get_bot", return_value=self.bot),
-            patch.object(functions, "fetch_feed", AsyncMock(side_effect=lambda _: self.feed)),
+            patch.object(functions, "fetch_feed", AsyncMock(side_effect=lambda _, **kwargs: self.feed)),
             patch.object(functions.rss_get, "report_status", AsyncMock()),
             patch.object(functions, "download_image", AsyncMock(return_value=(b"image", "rss.jpg"))),
             patch.object(functions.asyncio, "sleep", AsyncMock()),
@@ -905,6 +906,38 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await push()
         self.assertEqual([group for group, _ in self.bot.sent], ["group-a"])
 
+    async def test_x_rotation_continues_across_scheduled_rounds_refresh_and_manual_commands(self):
+        await self.enable_twitter()
+        message = GroupMessageCreateEvent.model_validate({
+            "id": "message", "timestamp": "2026-10-25T12:00:00+00:00",
+            "content": "rss account", "group_id": "group-a", "group_openid": "group-a",
+            "author": {"id": "member", "member_openid": "member", "bot": False, "member_role": "member"},
+        })
+        hosts = []
+
+        def respond(request):
+            hosts.append(request.url.host)
+            return httpx.Response(200, text=RSS_FEED)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with (
+                patch.object(self.functions.NetworkManager, "get_client", return_value=client),
+                patch.object(self.functions.config, "rsshub_host", "https://a.invalid"),
+                patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid", "https://c.invalid"]),
+                patch.object(self.functions, "fetch_feed", self.real_fetch_feed),
+                patch.object(self.rss, "R", self.functions.rss_get()),
+                patch.object(self.rss.rss_cmd, "send", AsyncMock()),
+                patch.object(self.rss.list_article, "finish", AsyncMock(side_effect=FinishedException)),
+            ):
+                await self.rss.auto_update_func()
+                await self.rss.auto_update_func()
+                await self.rss.handle_rss_cmd(message, Message("account"))
+                await self.rss.refresh_article()
+                with self.assertRaises(FinishedException):
+                    await self.rss.handle_list_article(message, Message("account"))
+                await self.rss.auto_update_func()
+        self.assertEqual(hosts, ["a.invalid", "b.invalid", "c.invalid"] * 2)
+
     async def test_manual_rss_uses_source_retries_and_backup_without_holding_connection(self):
         await self.seed()
         event_value = GroupMessageCreateEvent.model_validate({
@@ -1320,6 +1353,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.kuma_status = 200
         self.kuma_payload = {"ok": True}
         self.kuma_before_receive = None
+        self.hub_clock = datetime.now(timezone.utc).replace(tzinfo=None)
 
         async def receive(request):
             self.kuma_requests.append(request)
@@ -1335,6 +1369,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         client = httpx.AsyncClient(transport=httpx.MockTransport(receive))
         self.addAsyncCleanup(client.aclose)
         for patcher in (
+            patch.object(self.rss, "R", self.functions.rss_get(hub_sessions=self.sessions)),
+            patch.object(self.functions, "utc_now", side_effect=lambda: self.hub_clock),
             patch.object(self.rss.config, "target_group_openid", "ops-group"),
             patch.object(self.rss.config, "ut_url", "https://kuma.invalid/api/push/test-token?status=up&msg=OK&ping=&tenant=internal"),
             patch.object(self.functions.config, "rsshub_host_back", []),
@@ -1350,6 +1386,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await flush()
 
     async def expire_twitter_cooldown(self):
+        self.hub_clock += timedelta(days=2)
         async with self.sessions.begin() as session:
             state = await session.get(self.models.RSSSourceStatus, "twitter")
             state.retry_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
@@ -1393,7 +1430,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.enable_twitter()
         async with self.sessions.begin() as session:
             session.add(self.models.User(User_ID="other", User_Name="正常", Plantform="test"))
-        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url:
+        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url, **kwargs:
             self.feed if url.endswith("/other") else {"entries": [], "error": "private", "status_code": 404}
         )):
             await self.rss.auto_update_func()
@@ -1407,7 +1444,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             session.add_all(self.models.User(User_ID=f"other-{i}", User_Name="Twitter", Plantform="test") for i in range(4))
             session.add(self.models.Plantform(name="bilibili", url="/bilibili/user/", need_trans="0"))
             session.add(self.models.User(User_ID="zzz-bili", User_Name="B站", Plantform="bilibili"))
-        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url:
+        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url, **kwargs:
             self.feed if "/bilibili/" in url else {"entries": [], "error": "unavailable", "status_code": 503}
         )) as fetch:
             await self.rss.auto_update_func()
@@ -1452,12 +1489,338 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             state = await session.get(self.models.RSSSourceStatus, "twitter")
         self.assertIsNone(state.retry_at)
 
+    async def hub_command(self, args=""):
+        replies = []
+
+        async def finish(message):
+            replies.append(str(message))
+            raise FinishedException
+
+        with patch.object(self.rss.hub_load, "finish", finish), self.assertRaises(FinishedException):
+            await self.rss.hub_load.handlers[0].call(args=Message(args))
+        return replies[0]
+
+    async def test_hub_load_controls_are_only_for_superusers_and_survive_reordering(self):
+        from nonebot.rule import TrieRule
+
+        await self.enable_twitter()
+        for member, allowed in (("member", False), ("admin-member", True)):
+            event = GroupMessageCreateEvent.model_validate({
+                "id": "message", "timestamp": "2026-10-25T12:00:00+00:00",
+                "content": "X负载 停用 1", "group_id": "group", "group_openid": "group",
+                "author": {"id": member, "member_openid": member, "bot": False, "member_role": "member"},
+            })
+            state = {}
+            TrieRule.get_value(None, event, state)
+            self.assertEqual(await self.rss.hub_load.rule(None, event, state), allowed)
+        first, second = "https://a.invalid/private-path", "https://b.invalid"
+        with (
+            patch.object(self.functions.config, "rsshub_host", first),
+            patch.object(self.functions.config, "rsshub_host_back", [first + "/", second]),
+        ):
+            for invalid in ("停用 0", "启用 3", "停用 -1", "停用", "abc", "停用 1 2"):
+                self.assertIn("用法", await self.hub_command(invalid))
+            self.assertIn("2/2", await self.hub_command())
+            self.assertIn("已停用", await self.hub_command("停用 1"))
+            self.assertIn("至少保留", await self.hub_command("停用 2"))
+            for i in range(3):
+                await self.rss.R._fetch_user_feed(str(i), "/twitter/user/", "X")
+            self.assertTrue(all(c.args[0].startswith(second) for c in self.functions.fetch_feed.await_args_list))
+            panel = await self.hub_command()
+            for word in ("1/2", "实例 1", "实例 2", "已停用", "分配 3", "成功 3"):
+                self.assertIn(word, panel)
+            for private in ("invalid", "private-path", "https://"):
+                self.assertNotIn(private, panel)
+            await self.rss.R._fetch_user_feed("other", "/bilibili/user/", "B站")
+            self.assertTrue(self.functions.fetch_feed.await_args.args[0].startswith(first))
+        with (
+            patch.object(self.functions.config, "rsshub_host", second),
+            patch.object(self.functions.config, "rsshub_host_back", [first]),
+            patch.object(self.rss, "R", self.functions.rss_get(hub_sessions=self.sessions)),
+        ):
+            self.assertIn("实例 2 · 已停用", await self.hub_command())
+            self.assertIn("2/2", await self.hub_command("启用 2"))
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(self.bot.sent, [], "手动操作不冒充故障或恢复")
+
+    async def test_hub_control_respects_retry_after_and_refuses_to_disable_only_available_hub(self):
+        await self.enable_twitter()
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            self.functions.fetch_feed.side_effect = [
+                {"error": "limited", "rate_limited": True, "retry_after": 7200}, self.feed, self.feed,
+            ]
+            await self.rss.auto_update_func()
+            self.assertIn("至少保留", await self.hub_command("停用 2"))
+            self.assertIn("已停用", await self.hub_command("停用 1"))
+            panel = await self.hub_command("启用 1")
+            self.assertIn("1/2", panel)
+            self.assertIn("隔离", panel)
+            self.assertIn("探测", panel)
+            self.assertIn("限流", panel)
+            await self.rss.auto_update_func()
+            self.assertTrue(self.functions.fetch_feed.await_args.args[0].startswith("https://b.invalid"))
+
+    async def test_hub_enable_healthy_instance_wakes_exhausted_pool_without_fake_heartbeat(self):
+        await self.enable_twitter()
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            await self.hub_command("停用 2")
+            self.functions.fetch_feed.side_effect = [
+                {"status_code": 429, "error": "limited", "rate_limited": True, "retry_after": 7200},
+                self.feed,
+            ]
+            await self.rss.auto_update_func()
+            await self.flush_twitter()
+            await self.hub_command("启用 2")
+            await self.flush_twitter()
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["down"])
+            await self.rss.auto_update_func()
+            await self.flush_twitter()
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["down", "up"])
+            self.assertEqual(self.functions.fetch_feed.await_count, 2)
+            self.assertTrue(self.functions.fetch_feed.await_args.args[0].startswith("https://b.invalid"))
+            async with self.sessions() as session:
+                first = await session.get(self.models.TwitterHubState, self.rss.R.hubs.nodes[0].key)
+                self.assertEqual(first.retry_at, self.hub_clock + timedelta(hours=2))
+
+    async def test_hub_control_does_not_claim_success_after_failed_write(self):
+        await self.enable_twitter()
+        async with self.sessions.begin() as session:
+            await session.execute(text("CREATE TRIGGER fail_control BEFORE INSERT ON rss_twitter_hub "
+                                       "BEGIN SELECT RAISE(FAIL, 'simulated DB failure'); END"))
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            self.assertIn("失败", await self.hub_command("停用 1"))
+            self.assertIn("2/2", await self.hub_command())
+
+    async def test_hub_failure_and_recovery_go_to_ops_only_while_kuma_stays_up(self):
+        await self.enable_twitter()
+        visits = []
+        failed = True
+
+        def respond(url, **kwargs):
+            visits.append(url)
+            if failed and "broken.invalid" in url:
+                return {"error": "private diagnostic", "status_code": 401, "entries": []}
+            return self.feed
+
+        with (
+            patch.object(self.functions.config, "rsshub_host", "https://broken.invalid/private-path"),
+            patch.object(self.functions.config, "rsshub_host_back", ["https://working.invalid"]),
+            patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=respond)),
+        ):
+            await self.rss.auto_update_func()
+            await self.flush_twitter()
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["up"])
+            self.assertEqual(self.bot.sent, [], "采集和 Kuma 上报都不直接发 QQ")
+            self.assertTrue(callable(getattr(self.rss, "auto_hub_report_func", None)))
+            await self.rss.auto_hub_report_func()
+            self.assertEqual([group for group, _ in self.bot.sent], ["ops-group"])
+            report = str(self.bot.sent[0][1])
+            for word in ("实例 1", "401", "实例 2", "接管", "1/2", "探测"):
+                self.assertIn(word, report)
+            for private in ("broken.invalid", "working.invalid", "private", "test-token"):
+                self.assertNotIn(private, report)
+            await self.rss.auto_update_func()
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(len(self.bot.sent), 1)
+            self.assertEqual(sum("broken.invalid" in url for url in visits), 1)
+            self.hub_clock += timedelta(hours=2)
+            await self.rss.auto_update_func()
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(len(self.bot.sent), 1, "探测仍失败不能重复发同一告警")
+            failed = False
+            self.hub_clock += timedelta(hours=2)
+            await self.rss.auto_update_func()
+            await self.rss.auto_hub_report_func()
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(len(self.bot.sent), 2)
+            self.assertIn("实例 1", str(self.bot.sent[-1][1]))
+            self.assertIn("恢复", str(self.bot.sent[-1][1]))
+            await self.flush_twitter()
+            self.assertTrue(all(row["status"] == "up" for row in self.kuma_accepted))
+
+    async def test_hub_cooldown_and_failed_notice_survive_restart_without_kuma(self):
+        await self.enable_twitter()
+        visits = []
+
+        def respond(url, **kwargs):
+            visits.append(url)
+            if "one.invalid" in url:
+                return {"error": "limited", "rate_limited": True, "retry_after": 7200}
+            return self.feed
+
+        with (
+            patch.object(self.functions.config, "rsshub_host", "https://one.invalid"),
+            patch.object(self.functions.config, "rsshub_host_back", ["https://two.invalid"]),
+            patch.object(self.functions.config, "ut_url", None),
+            patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=respond)),
+        ):
+            await self.rss.auto_update_func()
+            self.assertTrue(callable(getattr(self.rss, "auto_hub_report_func", None)))
+            with patch.object(self.rss, "get_bot", side_effect=ValueError("offline")):
+                await self.rss.auto_hub_report_func()
+            self.bot.failed_groups.add("ops-group")
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(self.bot.sent, [])
+            self.bot.failed_groups.clear()
+            self.hub_clock += timedelta(hours=1)
+            leases = []
+
+            async def check_connections():
+                leases.append(self.engine.pool.checkedout())
+
+            self.bot.before_send = check_connections
+            with patch.object(self.rss, "R", self.functions.rss_get(hub_sessions=self.sessions)):
+                await self.rss.auto_update_func()
+                await asyncio.gather(self.rss.auto_hub_report_func(), self.rss.auto_hub_report_func())
+            self.assertEqual(sum("one.invalid" in url for url in visits), 1, "重启后也需尊重较长的 Retry-After")
+            self.assertEqual(leases, [0])
+            self.assertEqual([group for group, _ in self.bot.sent], ["ops-group"])
+            self.assertIn("限流", str(self.bot.sent[0][1]))
+            self.assertEqual(self.kuma_requests, [])
+
+    async def test_all_rejected_hubs_pause_x_immediately_but_continue_bilibili(self):
+        await self.enable_twitter()
+        async with self.sessions.begin() as session:
+            session.add_all(self.models.User(User_ID=f"x-{i}", User_Name="X", Plantform="test") for i in range(5))
+            session.add(self.models.Plantform(name="bilibili", url="/bilibili/user/", need_trans="0"))
+            session.add(self.models.User(User_ID="zz-bili", User_Name="B站", Plantform="bilibili"))
+        with (
+            patch.object(self.functions.config, "rsshub_host_back", ["https://other.invalid"]),
+            patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url, **kwargs:
+                self.feed if "/bilibili/" in url else {"status_code": 401, "error": "denied", "entries": []})),
+        ):
+            await self.rss.auto_update_func()
+            self.assertEqual(self.functions.asyncio.sleep.await_count, 1, "池耗尽应跳过全部剩余 X 账号")
+            await self.flush_twitter()
+            await self.rss.auto_hub_report_func()
+        self.assertEqual([row["status"] for row in self.kuma_accepted], ["down"])
+        self.assertEqual(len(self.bot.sent), 1)
+        report = str(self.bot.sent[0][1])
+        for word in ("实例 1", "实例 2", "0/2", "无可用实例"):
+            self.assertIn(word, report)
+        async with self.sessions() as session:
+            self.assertIsNotNone(await session.get(self.models.RSSFeedCache, "zz-bili"))
+
+    async def test_hub_limit_and_private_account_do_not_pause_the_healthy_instance(self):
+        await self.enable_twitter()
+        async with self.sessions.begin() as session:
+            session.add(self.models.User(User_ID="zz-ok", User_Name="正常账号", Plantform="test"))
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            self.functions.fetch_feed.side_effect = [
+                {"error": "limited", "status_code": 429, "rate_limited": True, "retry_after": 7200},
+                {"error": "private", "status_code": 403, "target_error": True},
+                self.feed,
+            ]
+            await self.rss.auto_update_func()
+            await self.flush_twitter()
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(self.functions.fetch_feed.await_count, 3)
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["up"])
+            self.assertEqual(len(self.bot.sent), 1)
+            self.assertNotIn("已接管", str(self.bot.sent[0][1]), "私密目标响应不能算成功接管")
+
+    async def test_hub_earliest_probe_wakes_pool_without_shortening_longer_limit(self):
+        await self.enable_twitter()
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            async with self.sessions.begin() as session:
+                session.add(self.models.User(User_ID="zz-next", User_Name="下一账号", Plantform="test"))
+            self.functions.fetch_feed.side_effect = [
+                {"error": "limited", "status_code": 503, "retry_after": 7200},
+                {"error": "unavailable", "status_code": 503},
+                {"error": "denied", "status_code": 401},
+            ]
+            await self.rss.auto_update_func()
+            async with self.sessions() as session:
+                state = await session.get(self.models.RSSSourceStatus, "twitter")
+                self.assertFalse(state.available)
+                delay = (state.retry_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+                self.assertAlmostEqual(delay, 900, delta=5)
+            self.hub_clock += timedelta(minutes=20)
+            self.functions.fetch_feed.side_effect = [self.feed]
+            await self.rss.R._fetch_user_feed("ok", "/twitter/user/", "X")
+            self.assertTrue(self.functions.fetch_feed.await_args.args[0].startswith("https://b.invalid"))
+
+    async def test_hub_state_and_report_are_saved_together_after_slow_handoff(self):
+        await self.enable_twitter()
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def respond(url, **kwargs):
+            if "b.invalid" not in url:
+                return {"error": "denied", "status_code": 401}
+            waiting.set()
+            await release.wait()
+            return self.feed
+
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            self.functions.fetch_feed.side_effect = respond
+            query = asyncio.create_task(self.rss.R._fetch_user_feed("one", "/twitter/user/", "X"))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                await self.rss.auto_hub_report_func()
+                async with self.sessions() as session:
+                    self.assertEqual(list(await session.scalars(select(self.models.TwitterHubState))), [])
+                self.assertEqual(self.bot.sent, [])
+            finally:
+                release.set()
+                await query
+            async with self.sessions() as session:
+                self.assertEqual(len(list(await session.scalars(select(self.models.TwitterHubState)))), 1)
+                body = await session.scalar(select(self.models.TwitterHubNotice.body))
+                self.assertIn("实例 2 已接管", body)
+
+    async def test_hub_report_queue_writes_retry_without_repeating_collection_or_losing_order(self):
+        await self.enable_twitter()
+        async with self.sessions.begin() as session:
+            await session.execute(text("CREATE TRIGGER fail_hub_notice BEFORE INSERT ON rss_twitter_hub_notice "
+                                       "BEGIN SELECT RAISE(FAIL, 'simulated queue failure'); END"))
+        with patch.object(self.functions.config, "rsshub_host_back", ["https://b.invalid"]):
+            self.functions.fetch_feed.side_effect = [
+                {"status_code": 401, "error": "denied"}, self.feed, self.feed, self.feed,
+            ]
+            await self.rss.auto_update_func()
+            await self.flush_twitter()
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["up"])
+            await self.rss.auto_update_func()
+            self.assertEqual(self.functions.fetch_feed.await_count, 3)
+            async with self.sessions.begin() as session:
+                await session.execute(text("DROP TRIGGER fail_hub_notice"))
+            self.bot.ready = False
+            await self.rss.auto_hub_report_func()
+            async with self.sessions() as session:
+                rows = list(await session.scalars(select(self.models.TwitterHubState)))
+                self.assertEqual(len(rows), 1)
+                self.assertIsNotNone(rows[0].retry_at)
+                self.assertEqual(len(rows[0].hub_key), 64)
+                self.assertEqual(len(list(await session.scalars(select(self.models.TwitterHubNotice)))), 1)
+            self.hub_clock += timedelta(hours=2)
+            await self.rss.auto_update_func()
+            self.assertEqual(self.bot.sent, [])
+            self.bot.ready = True
+            await self.rss.auto_hub_report_func()
+            await self.rss.auto_hub_report_func()
+            self.assertEqual(len(self.bot.sent), 2)
+            self.assertIn("隔离", str(self.bot.sent[0][1]))
+            self.assertIn("恢复", str(self.bot.sent[1][1]))
+
+    async def test_hub_report_without_target_does_not_queue_or_depend_on_qq(self):
+        await self.enable_twitter()
+        with patch.object(self.rss.config, "target_group_openid", None), patch.object(self.rss, "get_bot") as get_bot:
+            self.feed = {"status_code": 401, "error": "denied"}
+            await self.rss.auto_update_func()
+            await self.rss.auto_hub_report_func()
+            await self.flush_twitter()
+            async with self.sessions() as session:
+                self.assertEqual(len(list(await session.scalars(select(self.models.TwitterHubState)))), 1)
+                self.assertEqual(list(await session.scalars(select(self.models.TwitterHubNotice))), [])
+            self.assertEqual([row["status"] for row in self.kuma_accepted], ["down"])
+            get_bot.assert_not_called()
+
     async def test_account_404_and_broken_backup_do_not_trip_global_breaker(self):
         await self.enable_twitter()
         async with self.sessions.begin() as session:
             session.add_all(self.models.User(User_ID=f"other-{i}", User_Name="其他", Plantform="test") for i in range(3))
 
-        def respond(url):
+        def respond(url, **kwargs):
             if url.startswith("https://backup.invalid"):
                 return {"entries": [], "error": "unavailable", "status_code": 503}
             if url.endswith("/other-2"):
@@ -1614,7 +1977,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             session.add(self.models.User(User_ID="zzz-bili", User_Name="B站", Plantform="bilibili"))
             await session.execute(text("CREATE TRIGGER fail_notice BEFORE INSERT ON rss_source_notice "
                                        "BEGIN SELECT RAISE(FAIL, 'simulated notice DB failure'); END"))
-        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url:
+        with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=lambda url, **kwargs:
             self.feed if "/bilibili/" in url else {"entries": [], "error": "limited", "rate_limited": True}
         )):
             await self.rss.auto_update_func()

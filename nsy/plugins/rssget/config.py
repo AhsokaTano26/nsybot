@@ -38,6 +38,8 @@ class Config(BaseModel):
     # 全部 RSSHub 失败时跨账号退避，防止连续请求扩大上游限流。
     rss_twitter_cooldown: int = Field(default=900, gt=0, le=86400)
     rss_twitter_failure_threshold: int = Field(default=3, gt=0, le=20)
+    # 按实例累计耗尽重试的普通故障。明确的鉴权错误与限流不等待阈值。
+    rss_twitter_hub_failure_threshold: int = Field(default=3, gt=0, le=20)
 
     # 复用 NoneBot HTTP 服务；默认关闭，启用必须配置独立 Token。
     rss_image_sync_enabled: bool = False

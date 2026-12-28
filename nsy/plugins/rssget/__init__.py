@@ -23,7 +23,7 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from nsy.plugins.rssget.models import User
+from nsy.plugins.rssget.models import TwitterHubNotice, User
 
 from .encrypt import encrypt
 from .availability import FeedUnavailable, SourceHealthManager, is_twitter_account, utc_now
@@ -60,7 +60,7 @@ B = DeepSeek()  # 初始化DeepSeek翻译类
 # B = BaiDu()  # 初始化百度翻译类
 # B = Ollama() # 初始化Ollama翻译类
 
-R = rss_get()  # 初始化rss类
+R = rss_get(hub_sessions=lambda: get_session())
 logger.add("data/log/info_log.txt", level="INFO",rotation="5 MB", retention="10 days")
 logger.add("data/log/error_log.txt", level="ERROR",rotation="5 MB")
 
@@ -1303,6 +1303,7 @@ async def handle_help(event: GroupMessageCreateEvent):
                 ("👥 群列表", "群列表", True),
                 ("📈 发送统计", "发送统计", True),
                 ("🔄 刷新推送", "refresh", True),
+                ("⚖️ X 负载", "X负载", True),
             ],
             [
                 ("群发·填参", "/发送 <内容>", False),
@@ -1379,6 +1380,7 @@ _collection_lock = asyncio.Lock()
 _refresh_lock = asyncio.Lock()
 _delivery_cache = {}
 _source_notice_lock = asyncio.Lock()
+_hub_notice_lock = asyncio.Lock()
 _rss_started_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
 
@@ -1432,9 +1434,12 @@ async def collect_articles():
                         await _observe_twitter(True)
             except FeedUnavailable as exc:
                 if twitter:
-                    outcome = SourceOutcome.RATE_LIMITED if exc.rate_limited else (
-                        SourceOutcome.UNAVAILABLE if exc.global_failure else SourceOutcome.ACCOUNT_FAILURE
-                    )
+                    if exc.exhausted:
+                        outcome = SourceOutcome.EXHAUSTED
+                    elif exc.rate_limited:
+                        outcome = SourceOutcome.RATE_LIMITED
+                    else:
+                        outcome = SourceOutcome.UNAVAILABLE if exc.global_failure else SourceOutcome.ACCOUNT_FAILURE
                     transition = source_round_transition(
                         twitter_round, outcome, retry_after=exc.retry_after,
                         threshold=config.rss_twitter_failure_threshold, cooldown=config.rss_twitter_cooldown,
@@ -1542,6 +1547,33 @@ async def refresh_():
     end_time = datetime.now()
     await refresh.finish(success(
         f"RSS 刷新完成，用时 `{end_time - start_time}`。", "🔄 手动刷新完成"
+    ))
+
+
+hub_load = on_command("X负载", aliases={"x负载", "X状态", "x状态"}, priority=10, rule=superuser_group_rule)
+
+
+@hub_load.handle()
+async def handle_hub_load(args: Message = CommandArg()):
+    pool = R.hubs
+    parts = args.extract_plain_text().split()
+    usage = "用法：X负载，或 X负载 停用/启用 实例编号。"
+    try:
+        await pool.prepare()
+        if parts:
+            slot = _parse_int(parts[-1], 0)
+            if len(parts) != 2 or parts[0] not in ("启用", "停用") or not 1 <= slot <= len(pool.nodes):
+                await hub_load.finish(warning(usage))
+            await pool.set_enabled(slot, parts[0] == "启用", utc_now())
+        async with get_session() as session:
+            paused_until = await SourceHealthManager.retry_at(session)
+    except ValueError as exc:
+        await hub_load.finish(warning(str(exc)))
+    except SQLAlchemyError:
+        await hub_load.finish(error("读取或保存 X 实例状态失败，请稍后重新查询。"))
+    await hub_load.finish(quoted_card(
+        "⚖️ X 采集负载", pool.summary(utc_now(), paused_until),
+        "分配和成功次数从本次启动开始统计。\n用 `X负载 停用 1` 或 `X负载 启用 1` 调整，启用后仍遵守冷却时间。",
     ))
 
 
@@ -1712,6 +1744,32 @@ async def auto_push_func():
         await push_cached_articles()
     except Exception as exc:
         logger.exception(f"缓存推送任务运行异常: {exc}")
+
+
+@scheduler.scheduled_job('interval', seconds=60, misfire_grace_time=60)
+async def auto_hub_report_func():
+    """单实例故障和恢复只通知 QQ 运维群，和整体 Kuma 心跳相互独立。"""
+    async with _hub_notice_lock:
+        try:
+            await R.hubs.flush()
+            group_id = config.target_group_openid
+            if not group_id:
+                return
+            async with get_session() as session:
+                pending = (await session.execute(select(
+                    TwitterHubNotice.id, TwitterHubNotice.body,
+                ).order_by(TwitterHubNotice.id).limit(10))).all()
+            if not pending:
+                return
+            bot = get_bot()
+            if not getattr(bot, "ready", True):
+                return
+            for notice_id, body in pending:
+                await send_group_message(bot, group_id, quoted_card("📡 X 采集实例报告", body))
+                async with get_session() as session, session.begin():
+                    await session.execute(delete(TwitterHubNotice).where(TwitterHubNotice.id == notice_id))
+        except Exception as exc:
+            logger.opt(exception=False).warning(f"X 实例报告未确认，保留重试：{type(exc).__name__}")
 
 
 @scheduler.scheduled_job('interval', seconds=60, misfire_grace_time=60)

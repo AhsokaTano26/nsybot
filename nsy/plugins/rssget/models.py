@@ -75,6 +75,26 @@ class RSSSourceNotice(Model):
     observed_at = Column(DateTime, nullable=False)
 
 
+class TwitterHubState(Model):
+    """用实例地址摘要关联隔离和维护状态，不保存连接地址。"""
+
+    __tablename__ = "rss_twitter_hub"
+    hub_key = Column(String(64), primary_key=True, nullable=False)
+    disabled = Column(BOOLEAN, nullable=False)
+    failures = Column(Integer, nullable=False)
+    retry_at = Column(DateTime, nullable=True)
+    reason = Column(String(96), nullable=False)
+
+
+class TwitterHubNotice(Model):
+    """与全局 Kuma 队列分开，按发生顺序发送到运维群。"""
+
+    __tablename__ = "rss_twitter_hub_notice"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    body = Column(Text, nullable=False)
+
+
 class RSSIngestQueue(Model):
     """先持久化原始条目，入库成功后与文章、图片索引原子确认。"""
 

@@ -15,9 +15,10 @@ from nonebot_plugin_orm import get_session
 from sqlalchemy.exc import SQLAlchemyError
 
 from .config import Config
-from .availability import FeedUnavailable, utc_now
+from .availability import FeedUnavailable, is_twitter_account, utc_now
 from .format_json import Format
 from .get_id import get_id
+from .hub_pool import Hub, HubChanges, HubPool, rejection, rsshub_hosts, target_error
 from .models_method import DetailManager, PlantformManager, UserManager
 from .models import RSSFeedCache
 from .resource_limits import FeedResourceError, FeedSyntaxError, check_feed_structure, read_feed_body
@@ -88,15 +89,25 @@ def _parse_group_config(group_config) -> dict:
     return _DEFAULT_GROUP_CONFIG
 
 
-async def fetch_feed(url: str) -> dict:
-    """首次请求加三次指数退避；较长 Retry-After 延后该实例，交给调用方切备用。"""
-    parts = urlsplit(url)
-    host = parts.netloc
-    # 共享同一路由的账号冷却，但不把 Twitter 的上游限制施加到 B 站等平台。
-    scope = (parts.scheme, host, parts.path.rsplit("/", 1)[0])
+def _valid_feed(data: dict) -> bool:
+    return not data.get("error") and bool(data.get("entries") or (data.get("version") and not data.get("bozo")))
+
+
+async def fetch_feed(url: str, *, hub: Hub | None = None) -> dict:
+    """首次请求加三次指数退避；较长 Retry-After 冷却该路由，交给调用方切源。"""
+    # X 的跨路由冷却统一由实例池管理，不读写其他平台的路由退避。
+    scope = None
+    if hub is None:
+        parts = urlsplit(url)
+        route = parts.path if parts.query else parts.path.rsplit("/", 1)[0]
+        scope = (parts.scheme, parts.netloc, route)
+    generation = hub.generation if hub else None
     rate_limited, retry_after = False, 0
     for attempt in range(4):
-        backoff = NetworkManager._rss_backoffs.get(scope)
+        if attempt and hub and (hub.disabled or generation != hub.generation):
+            # 等待期间其他请求已触发隔离，或超管已停用此实例。
+            return failure
+        backoff = NetworkManager._rss_backoffs.get(scope) if scope else None
         if backoff is not None:
             deadline, failure = backoff
             remaining = math.ceil((deadline - utc_now()).total_seconds())
@@ -104,23 +115,22 @@ async def fetch_feed(url: str) -> dict:
                 return dict(failure, retry_after=remaining)
             NetworkManager._rss_backoffs.pop(scope, None)
         result = await _fetch_feed_once(url)
-        valid = result.get("entries") or (result.get("version") and not result.get("bozo"))
-        if valid and not result.get("error"):
+        if _valid_feed(result):
             return result
         rate_limited |= bool(result.get("rate_limited"))
         retry_after = max(retry_after, result.get("retry_after", 0))
         failure = dict(result, error=result.get("error") or "Invalid RSS", rate_limited=rate_limited,
                        retry_after=retry_after)
-        if result.get("resource_limited"):
+        if result.get("resource_limited") or (hub and (rejection(failure) or target_error(failure))):
             return failure
         # 不在采集锁内等待很长的上游冷却；同一实例上的后续账号也遵守它。
         if retry_after > 30:
-            return _remember_rss_backoff(scope, retry_after, failure)
+            return _remember_rss_backoff(scope, retry_after, failure) if scope else failure
         if attempt < 3:
             delay = max(config.rss_fetch_retry_base * 2 ** attempt, result.get("retry_after", 0))
-            logger.warning(f"RSS 请求失败，{delay:g} 秒后第 {attempt + 1}/3 次重试：{host}")
+            logger.warning(f"RSS 请求失败，{delay:g} 秒后第 {attempt + 1}/3 次重试")
             await asyncio.sleep(delay)
-    if rate_limited:
+    if rate_limited and scope:
         cooldown = max(config.rss_twitter_cooldown, retry_after)
         return _remember_rss_backoff(scope, cooldown, failure)
     return failure
@@ -151,34 +161,49 @@ async def _fetch_feed_once(url: str) -> dict:
                             raise FeedSyntaxError("InvalidFeedRedirect")
                         continue
                     if resp.is_error:
+                        if resp.status_code == 429:
+                            # 已有明确限流信号，直接按响应头退避，无需等待错误页。
+                            return _http_feed_failure(resp, "")
                         try:
                             reason = (await read_feed_body(resp, 16384, prefix=True)).decode("utf-8", errors="replace")
-                        except FeedResourceError:
-                            # 诊断正文不可信时仍必须尊重状态码及 Retry-After。
+                        except (FeedResourceError, httpx.RequestError):
+                            # 诊断正文损坏或读取超时，仍需保留已收到的状态码及 Retry-After。
                             reason = ""
-                        return _http_feed_failure(resp, reason, url)
+                        return _http_feed_failure(resp, reason)
                     content = await read_feed_body(resp, config.rss_feed_max_bytes)
+                    # 某些代理将上游报错包装在 200 页面中。只检查错误页前缀，避免把推文内容当成诊断。
+                    if content[:256].lstrip().lower().startswith((b"<html", b"<!doctype html", b"{")):
+                        return _http_feed_failure(resp, content[:16384].decode("utf-8", errors="replace"))
                     check_feed_structure(content)
                     parsed = feedparser.parse(content)
                     if parsed.bozo:
-                        logger.warning(f"RSS 格式异常: {url}")
+                        logger.warning("RSS 格式异常")
                     return parsed
             raise FeedSyntaxError("FeedRedirectLimit")
     except FeedResourceError as exc:
         logger.warning(f"RSS 超出处理预算或编码无效：{exc}")
         return {"entries": [], "error": str(exc), "resource_limited": not isinstance(exc, FeedSyntaxError)}
     except httpx.HTTPStatusError as e:
-        return _http_feed_failure(e.response, "", url)
+        return _http_feed_failure(e.response, "")
     except httpx.RequestError as e:
-        logger.error(f"网络请求异常: {type(e).__name__} on {url}")
+        logger.error(f"网络请求异常: {type(e).__name__}")
     except Exception as e:
-        logger.exception(f"解析非预期错误: {url}")
+        logger.error(f"解析非预期错误: {type(e).__name__}")
     return {"entries": [], "error": "Fetch failed"}
 
 
-def _http_feed_failure(response, reason, url):
-    logger.error(f"HTTP错误 {response.status_code}: {url}")
+def _http_feed_failure(response, reason):
+    logger.error(f"RSS 返回错误响应，HTTP {response.status_code}")
     reason = reason.casefold()
+    target = any(term in reason for term in (
+        "tweets are protected", "posts are protected", "protected account", "private account",
+        "user not found", "user has been suspended", "not authorized to see",
+    ))
+    auth = any(term in reason for term in (
+        "invalid or expired token", "could not authenticate you", "bad authentication data",
+        "authentication failed", "session expired", "401 unauthorized", "status code 401",
+        "登录已失效", "认证失败",
+    ))
     rate_limited = response.status_code == 429 or any(
         term in reason for term in ("rate limit", "ratelimit", "too many requests", "too_many_requests")
     )
@@ -195,10 +220,22 @@ def _http_feed_failure(response, reason, url):
         except (ValueError, TypeError, OverflowError):
             pass
     return {"entries": [], "error": "HTTP error", "status_code": response.status_code,
+            "target_error": target, "auth_failed": auth,
             "rate_limited": rate_limited, "retry_after": max(0, min(retry_after, 86400))}
 
 
 class rss_get():
+    def __init__(self, *, hub_sessions=None):
+        self._hubs = None
+        self._hub_sessions = hub_sessions
+
+    @property
+    def hubs(self) -> HubPool:
+        hosts = rsshub_hosts(config)
+        if self._hubs is None or self._hubs.hosts != hosts:
+            self._hubs = HubPool(hosts, self._hub_sessions)
+        return self._hubs
+
     @staticmethod
     async def report_status(status_url, *, available, observed_at):
         """等待 Kuma 确认，失败由独立上报任务保留重试，不输出含 Token 的 URL。"""
@@ -306,25 +343,44 @@ class rss_get():
             logger.info(f"群 {group_id} RSS 正文与附件发送完成")
 
     async def _fetch_user_feed(self, userid: str, route: str, platform_name: str):
-        hosts = list(dict.fromkeys([config.rsshub_host, *(config.rsshub_host_back or [])]))
-        failures = []
-        for host in hosts:
-            if not host:
-                continue
-            data = await fetch_feed(f"{host.rstrip('/')}/{route.lstrip('/')}{userid}")
-            valid = data.get("entries") or (data.get("version") and not data.get("bozo"))
-            if valid and not data.get("error"):
-                return data
-            failures.append(data)
-            logger.warning(f"用户 {userid} 的 RSS 源无有效条目，尝试下一个源")
+        pool = self.hubs if is_twitter_account(platform_name, route) else None
+        if pool:
+            await pool.prepare()
+        candidates = pool.candidates(utc_now) if pool else self.hubs.nodes
+        changes, failures = HubChanges(), []
+        try:
+            for node in candidates:
+                url = f"{node.base}/{route.lstrip('/')}{userid}"
+                if pool:
+                    generation = node.generation
+                    node.active += 1
+                    node.requests += 1
+                    try:
+                        data = await fetch_feed(url, hub=node)
+                    finally:
+                        node.active -= 1
+                else:
+                    data = await fetch_feed(url)
+                valid = _valid_feed(data)
+                if pool:
+                    changes.observe(node, generation, data, valid, utc_now(), config)
+                if valid:
+                    return data
+                failures.append(data)
+                logger.warning(f"RSSHub 实例 {node.slot} 未取得有效响应")
+        finally:
+            if pool:
+                await pool.finish(changes, utc_now())
+        blocked = pool.blocked_for(utc_now(), config.rss_twitter_cooldown) if pool else 0
+        # 有实例明确识别出目标不可见时，其余实例的拒绝只影响各自健康状态。
+        target_failed = any(map(target_error, failures))
         raise FeedUnavailable(
-            rate_limited=any(item.get("rate_limited") or item.get("status_code") == 429 for item in failures),
-            retry_after=max((item.get("retry_after", 0) for item in failures), default=0),
-            # 明确的账号级错误优先，避免备用实例宕机导致连续失效账号误触发全局熔断。
-            global_failure=bool(failures) and all(
-                item.get("status_code") not in (400, 404, 410) and not item.get("resource_limited")
-                for item in failures
+            rate_limited=not target_failed and any(
+                item.get("rate_limited") or item.get("status_code") == 429 for item in failures
             ),
+            retry_after=blocked if pool else max((item.get("retry_after", 0) for item in failures), default=0),
+            exhausted=bool(blocked),
+            global_failure=bool(blocked) or (bool(failures) and not target_failed),
         )
 
     async def handle_rss(self, userid: str, group_id_list: list, group_configs: dict = None):

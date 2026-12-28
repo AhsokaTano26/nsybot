@@ -24,7 +24,7 @@ docker compose logs -f nonebot
 
 生产 Compose 固定每 20 分钟采集，使用单个 Gunicorn worker，整个容器内存上限为 **300,000,000 字节（300 MB）**，且禁止额外 swap。Gunicorn 配置也固定为一个 worker，避免多进程重复执行定时任务。资源边界、状态机和容器验证方法见 [性能与资源预算](performance.md)。
 
-本次 RSS 升级新增账号窗口缓存、Twitter 采集状态、待上报状态及 `rss_ingest_queue` 入库补偿表，保留现有文章、图片游标与群推送记录。队列与 SQLite 文件一起持久化在挂载的数据目录。Twitter 上下线使用 `UT_URL` 上报 Uptime Kuma，由 Kuma 发送通知；可通过 `RSS_TWITTER_COOLDOWN` 和 `RSS_TWITTER_FAILURE_THRESHOLD` 调整故障退避，默认分别为 900 秒和 3 个连续失败账号，详见 [RSS 说明](rss.md#twitter-限流与上下线通知)。
+本次迁移增加 `rss_twitter_hub` 和 `rss_twitter_hub_notice`。前者保存各实例的停用、失败与冷却状态，后者保存 QQ 运维群待发报告。已有的账号窗口、文章、图片游标、群推送记录、入库补偿队列和 Kuma 上报记录均保留。单实例故障和整体采集状态分开报告，详见 [RSS 说明](rss.md#twitter-限流与上下线通知)。
 
 发布镜像为 [tano26/nsybot:latest](https://hub.docker.com/r/tano26/nsybot/tags)，也可从当前代码构建：
 
@@ -51,11 +51,14 @@ docker compose up -d
 | `QQ_USE_WEBSOCKET` | 默认 `true`，使用官方 WebSocket 事件连接 |
 | `SUPERUSERS` | 超管成员 OpenID 的 JSON 数组，如 `'["member_openid"]'` |
 | `SQLALCHEMY_DATABASE_URL` | Docker 使用 `sqlite+aiosqlite:////app/data/db.sqlite3` |
-| `RSSHUB_HOST` | RSSHub 实例地址；插件默认 `https://rsshub.app`，需替换示例占位值 |
-| `RSSHUB_HOST_BACK` | 备用实例地址的 JSON 数组，可设为 `[]` |
+| `RSSHUB_HOST` | 首个 RSSHub 实例地址，插件默认 `https://rsshub.app`，需替换示例占位值 |
+| `RSSHUB_HOST_BACK` | 其他实例地址的 JSON 数组，单实例可设为 `[]`。X 在可调度实例间轮询，其他平台按主备顺序使用 |
 | `REFRESH_TIME` | 全账户 RSS 采集间隔，单位分钟，默认 `20`；全天运行 |
 | `RSS_PUSH_INTERVAL` | 独立 QQ 缓存推送检查间隔，单位秒，默认 `60`；夜间休息规则保留 |
-| `RSS_FETCH_RETRY_BASE` | RSS 请求首次重试等待秒数，默认 `2`；三次等待按指数增长后切备用实例 |
+| `RSS_FETCH_RETRY_BASE` | 网络或服务异常的首次重试等待秒数，默认 `2`，最多重试三次 |
+| `RSS_TWITTER_HUB_FAILURE_THRESHOLD` | 单台实例连续耗尽重试的次数，默认 `3`，范围 1–20。X 鉴权被拒、限流或明确要求等待超过 30 秒时立即隔离 |
+| `RSS_TWITTER_FAILURE_THRESHOLD` | 连续多少个 X 目标出现全源网络或服务故障后暂停本轮，默认 `3`，范围 1–20 |
+| `RSS_TWITTER_COOLDOWN` | 实例隔离及整体退避的默认秒数，默认 `900`，范围 1–86400。各实例单独遵守更长的 `Retry-After`，最长一天 |
 | `RSS_INGEST_RETRY_INTERVAL` | 独立入库补偿检查间隔，默认 `60` 秒 |
 | `RSS_INGEST_RETRY_BATCH` | 每次补偿最多处理的到期条目数，默认 `100` |
 | `RSS_FEED_MAX_BYTES` | 解压后单次 RSS 响应上限，默认 `4194304`（4 MiB），最多 8 MiB |
@@ -63,14 +66,18 @@ docker compose up -d
 | `RSS_INGEST_RETRY_MAX_BYTES` | 每批补偿加载的原始数据上限，默认 4 MiB，最多 8 MiB |
 | `RSS_INGEST_RETRY_MAX_SECONDS` | 每批补偿处理时间预算，默认 1 秒，最多 5 秒；在条目之间检查 |
 | `API_KEY` / `MODEL_NAME` | DeepSeek API Key 与翻译模型名 |
-| `TARGET_GROUP_OPENID` | 可选的运维通知群 OpenID |
-| `UT_URL` | Twitter 采集的 Uptime Kuma Push URL；通知渠道在 Kuma 配置，心跳间隔需覆盖采集间隔及一轮耗时 |
+| `TARGET_GROUP_OPENID` | 可选的 QQ 运维群 OpenID，接收单台实例的故障、接管和恢复报告，以及机器人原有的运维消息 |
+| `UT_URL` | 可选的 Uptime Kuma Push URL，监控 X 整体可用性。心跳间隔需覆盖采集间隔、一轮耗时和上报延迟 |
 | `BIRTHDAY_REMINDER_ENABLED` | 生日定时提醒开关，默认 `true` |
 | `EXCHANGE_RATE_REMINDER_ENABLED` | 汇率定时推送总开关，默认 `true`，仍需群内 `汇率 开启` |
 | `EXCHANGE_RATE_DB_PATH` | 汇率 SQLite 缓存与群计划，默认 `data/exchange_rate.sqlite3` |
 | `EXCHANGE_RATE_PROVIDER` | 汇率固定来源，默认 `CFETS`，也可选择 `ECB` |
 | `RSS_IMAGE_SYNC_ENABLED` | 内部图片 API 开关，默认 `false` |
 | `RSS_IMAGE_SYNC_TOKEN` | API 独立 Bearer Token；启用时不能为空 |
+
+部署前请确认每个 RSSHub 实例都能处理 X 请求。超管在群内发送 `X负载` 查看分配和健康状态，使用 `X负载 停用 2`、`X负载 启用 2` 控制对应实例。编号按当前配置顺序从 1 开始，空项和重复地址不占编号。详见 [RSSHub 实例轮询与故障切换](rss.md#rsshub-实例轮询与故障切换)。
+
+nsybot 只能观察 RSSHub 的响应。若多台实例共用同一 X 账号，均匀分配到实例也可能集中到该账号。若希望按账号定位问题，请在部署记录中保留各实例与账号的对应关系。
 
 当前默认翻译器为 DeepSeek，不使用 `SECRET_KEY`。代码中还保留百度、阿里等翻译类；切换翻译器需要修改 RSS 插件中的实例，不能只靠更换密钥完成。
 
