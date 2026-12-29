@@ -44,6 +44,20 @@ def article_sections(pages):
 
 
 class RSSArticleMessageTests(unittest.TestCase):
+    def test_short_label_keeps_full_target_and_rejects_invalid_or_unsafe_links(self):
+        self.assertEqual(qq_utils.article_link("https://example.org/a(b)?id=1&b=2#tag"),
+                         "[查看原文](https://example.org/a%28b%29?id=1&b=2#tag)")
+        self.assertEqual(qq_utils.article_link("https://例子.测试:8443/中 文"),
+                         "[查看原文](https://xn--fsqu00a.xn--0zwm56d:8443/%E4%B8%AD%20%E6%96%87)")
+        self.assertEqual(qq_utils.article_link("https://[::1]:8080/ok"),
+                         "[查看原文](https://[::1]:8080/ok)")
+        for url in ("", None, "invalid", "javascript:alert(1)", "file:///tmp/rss",
+                    "https://x.com/\nlink", "https://user@host.invalid/", "https://[invalid",
+                    "https://bad host/xx", "https://example.org:abc/", "https://example.org:70000/",
+                    "https://example.org/\ud800", "https://bad\x00host/xx",
+                    "https://example.org/" + "a" * 4000):
+            self.assertEqual(qq_utils.article_link(url), "")
+
     def render(self, text, translation=None, **metadata):
         renderer = getattr(qq_utils, "article_messages", None)
         self.assertTrue(callable(renderer), "RSS must expose a complete article pager")

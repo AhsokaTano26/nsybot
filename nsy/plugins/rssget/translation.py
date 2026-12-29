@@ -49,10 +49,8 @@ class BaiDu:
 
         result = response.json()
 
-        # 提取单个 dst
-        first_translation = result["result"]["trans_result"][0]["dst"]
-
-        return first_translation
+        # 多段输入可能逐段返回，任何一段缺失时由调用方回退原文。
+        return "\n".join(part["dst"] for part in result["result"]["trans_result"])
 
 
     async def get_access_token(self):
@@ -184,7 +182,10 @@ class DeepSeek:
                 ],
                 stream=False
             )
-            return response.choices[0].message.content
+            choice = response.choices[0]
+            if choice.finish_reason != "stop":
+                return None
+            return choice.message.content
 
 
 

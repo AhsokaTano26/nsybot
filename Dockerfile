@@ -21,6 +21,11 @@ WORKDIR /app
 ENV TZ Asia/Shanghai
 ENV PYTHONPATH=/app
 
+# RSS 正文卡片在本地渲染，运行时无需另行下载字体。
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji libfribidi0 \
+  && rm -rf /var/lib/apt/lists/*
+
 COPY ./docker/gunicorn_conf.py ./docker/start.sh ./docker/prestart.sh /app/
 RUN chmod +x /app/start.sh /app/prestart.sh
 
@@ -34,6 +39,9 @@ COPY --from=requirements_stage /wheel /wheel
 
 RUN pip install --no-cache-dir gunicorn uvicorn[standard] nonebot2 nb-cli \
   && pip install --no-cache-dir --no-index --force-reinstall --find-links=/wheel -r /wheel/requirements.txt && rm -rf /wheel
+
+# 让 glibc 及时归还卡片渲染、图片上传后空闲的大块堆内存。
+ENV MALLOC_TRIM_THRESHOLD_=131072
 COPY . /app/
 
 CMD ["/app/start.sh"]

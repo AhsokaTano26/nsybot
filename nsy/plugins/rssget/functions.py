@@ -12,11 +12,11 @@ import httpx
 from nonebot import get_bot, get_plugin_config
 from nonebot.log import logger
 from nonebot_plugin_orm import get_session
-from sqlalchemy.exc import SQLAlchemyError
 
 from .config import Config
+from .avatars import feed_avatar
+from .card_delivery import delivery_rejection, send_body
 from .availability import FeedUnavailable, is_twitter_account, utc_now
-from .format_json import Format
 from .get_id import get_id
 from .hub_pool import Hub, HubChanges, HubPool, rejection, rsshub_hosts, target_error
 from .models_method import DetailManager, PlantformManager, UserManager
@@ -24,8 +24,9 @@ from .models import RSSFeedCache
 from .resource_limits import FeedResourceError, FeedSyntaxError, check_feed_structure, read_feed_body
 from .state_machines import DeliveryDecision, delivery_decision
 from .trans_msg import if_self_trans, if_trans
-from .update_text import cache_entries, get_text, update_text
-from nsy.qq_utils import article_messages, download_image, error, file_image, image_transfer_slot, send_group_message
+from .update_text import cache_entries, load_article, translated_content
+from nsy import rss_card
+from nsy.qq_utils import download_image, error, file_image, image_transfer_slot, send_group_message
 
 config = get_plugin_config(Config)
 
@@ -73,6 +74,7 @@ _DEFAULT_GROUP_CONFIG = {
     "if_need_trans": True,
     "if_need_self_trans": False,
     "if_need_translate": True,
+    "article_mode": rss_card.TRANSLATED,
     "push_limit": 1,
 }
 
@@ -80,10 +82,14 @@ _DEFAULT_GROUP_CONFIG = {
 def _parse_group_config(group_config) -> dict:
     """从群组配置对象或None解析配置字典"""
     if group_config:
+        mode = rss_card.ORIGINAL
+        if group_config.if_need_translate:
+            mode = rss_card.BOTH if getattr(group_config, "include_original", False) else rss_card.TRANSLATED
         return {
             "if_need_trans": group_config.if_need_trans,
             "if_need_self_trans": group_config.if_need_self_trans,
             "if_need_translate": group_config.if_need_translate,
+            "article_mode": mode,
             "push_limit": 1 if group_config.push_limit is None else group_config.push_limit,
         }
     return _DEFAULT_GROUP_CONFIG
@@ -267,17 +273,21 @@ class rss_get():
                         del data
                 return True
             except Exception as exc:
+                if delivery_rejection(exc):
+                    raise
                 if attempt < 3:
                     logger.warning(f"图片发送失败，将重试：{type(exc).__name__}")
                     await asyncio.sleep((attempt + 1) * 2)
                 else:
-                    logger.error(f"图片发送达到最大重试次数：{img_url}")
+                    logger.error(f"图片发送达到最大重试次数：{type(exc).__name__}")
                     try:
                         await send_group_message(
                             get_bot(), group_id,
                             error("正文已发送，但这张图片在重试后仍发送失败。", "🖼️ 图片发送失败"),
                         )
                     except Exception as warning_error:
+                        if delivery_rejection(warning_error):
+                            raise
                         logger.warning(f"图片失败提示也未发送：{type(warning_error).__name__}")
         return False
 
@@ -309,13 +319,14 @@ class rss_get():
         if decision is DeliveryDecision.SEND:
             translation = None
             if if_need_trans and if_need_translate:
-                translation = content.get("trans_text") or "（暂无翻译）"
+                translation = content.get("trans_text")
 
             async with _msg_semaphore:
                 await self.handle_markdown_send(
                     group_id=group_id,
                     content=content,
                     translation=translation,
+                    mode=gc["article_mode"],
                 )
             return True
         return False
@@ -323,20 +334,29 @@ class rss_get():
     @staticmethod
     async def handle_markdown_send(
         group_id: str, content: dict, translation: str | None = None,
+        *, mode: str = rss_card.TRANSLATED,
     ):
         """正文发送失败由调用方重试；附件失败降级为带警告的正文成功。"""
         bot = get_bot()
         try:
-            for message in article_messages(content, translation, config.model_name if translation else None):
-                await send_group_message(bot, group_id, message)
+            if not await send_body(content, translation, mode,
+                                   lambda message: send_group_message(bot, group_id, message), config.model_name):
+                return
         except Exception as exc:
-            logger.error(f"发送群 {group_id} RSS 正文失败：{exc}")
+            logger.error(f"发送群 {group_id} RSS 正文失败：{type(exc).__name__}")
             raise
         images = list(dict.fromkeys(content.get("images") or []))
         failures = 0
         for url in images:
-            if not await rss_get().send_qq_image(url, group_id):
-                failures += 1
+            try:
+                if not await rss_get().send_qq_image(url, group_id):
+                    failures += 1
+            except Exception as exc:
+                reason = delivery_rejection(exc)
+                if not reason:
+                    raise
+                logger.warning(f"群 {group_id} RSS 正文已发送，停止发送配图：{reason}")
+                return
         if failures:
             logger.warning(f"群 {group_id} RSS 正文已发送，{failures} 张附件失败")
         else:
@@ -427,6 +447,7 @@ class rss_get():
             snapshot = await session.get(RSSFeedCache, userid)
             values = dict(
                 entries=serialized,
+                avatar_url=feed_avatar(data),
                 digest=sha256(serialized.encode("utf-8")).hexdigest(),
                 collected_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
@@ -434,6 +455,7 @@ class rss_get():
                 session.add(RSSFeedCache(account_id=userid, **values))
             else:
                 snapshot.entries = values["entries"]
+                snapshot.avatar_url = values["avatar_url"]
                 snapshot.digest = values["digest"]
                 snapshot.collected_at = values["collected_at"]
             await session.commit()
@@ -452,34 +474,32 @@ class rss_get():
             if platform is None:
                 return False
             username, need_trans = user.User_Name, int(platform.need_trans)
+            platform_name, avatar_url = platform.name, snapshot.avatar_url
+            avatar_observed_at = snapshot.collected_at
             # 恢复 feedparser 的字段别名（description/summary、enclosures/links 等）。
             entries_info = json.loads(snapshot.entries, object_hook=feedparser.FeedParserDict)
         groups = list(dict.fromkeys(map(str, group_id_list)))
         configs = group_configs or {}
         flags = {}
         content_tasks = {}
+        translation_tasks = {}
 
         async def load_content(entry, trueid):
-            try:
-                content = await get_text(trueid)
-            except (ValueError, SyntaxError, TypeError, AttributeError, SQLAlchemyError) as exc:
-                logger.warning(f"文章缓存不可用，将从 RSS 重建：{type(exc).__name__}")
-                content = None
-            translate = need_trans if any(
-                _parse_group_config(configs.get(target))["if_need_translate"] for target in groups
-            ) else 0
-            if not content or (translate and not content.get("trans_text")):
-                content = await Format().extract_content(entry, translate)
-                content.update(username=username, id=trueid)
-                await update_text(content)
-            content["username"] = username
+            content = await load_article(entry, trueid, username)
+            content.update(account=userid, platform=platform_name, avatar_url=avatar_url,
+                           avatar_observed_at=avatar_observed_at)
             return content
 
-        async def content_for(entry, trueid):
-            # 同一账号并行投递多群时，共用一份缓存读取/正文提取/翻译任务。
+        async def content_for(entry, trueid, translate):
+            # 通过过滤和去重后才按需翻译。原文群不等待翻译，其他群共享翻译结果。
             if trueid not in content_tasks:
                 content_tasks[trueid] = asyncio.create_task(load_content(entry, trueid))
-            return await content_tasks[trueid]
+            content = await content_tasks[trueid]
+            if not translate:
+                return content
+            if trueid not in translation_tasks:
+                translation_tasks[trueid] = asyncio.create_task(translated_content(content))
+            return await translation_tasks[trueid]
 
         async def deliver_group(group):
             complete = True
@@ -520,7 +540,7 @@ class rss_get():
                                     session, id=skipped_id, summary=entry.get("title"), updated=None,
                                 )
                             continue
-                        content = await content_for(entry, trueid)
+                        content = await content_for(entry, trueid, need_trans and gc["if_need_translate"])
                         if started_previous:
                             await asyncio.sleep(random.uniform(5, 15))
                         # 已开始发出的文章即使后续页或去重写入失败，也需要篇间等待。
@@ -535,7 +555,8 @@ class rss_get():
                             )
                 except Exception as exc:
                     complete = False
-                    logger.error(f"处理 {group} 对 {userid} 的文章 {trueid} 失败：{exc}")
+                    reason = delivery_rejection(exc) or type(exc).__name__
+                    logger.error(f"处理 {group} 对 {userid} 的文章 {trueid} 失败：{reason}")
             return complete
 
         return all(await asyncio.gather(*(deliver_group(group) for group in groups)))

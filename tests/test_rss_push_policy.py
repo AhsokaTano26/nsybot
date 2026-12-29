@@ -115,7 +115,10 @@ class RSSPushPolicyTests(unittest.IsolatedAsyncioTestCase):
                 async with self.sessions() as session:
                     with self.assertRaises(IntegrityError):
                         await session.execute(text("""
-                            INSERT INTO Group_config VALUES ('invalid', 1, 0, 1, 0, 1, :limit)
+                            INSERT INTO Group_config (
+                                group_id, if_need_trans, if_need_self_trans, if_need_translate,
+                                if_need_photo_num_mention, if_need_merged_message, push_limit
+                            ) VALUES ('invalid', 1, 0, 1, 0, 1, :limit)
                         """), {"limit": invalid})
                     await session.rollback()
 

@@ -4,10 +4,11 @@ import hashlib
 import json
 
 from nonebot_plugin_orm import async_scoped_session
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 
-from .models import (Content, Detail, Groupconfig, Plantform,  # 导入你的模型定义
-                     Subscribe, User)
+from .avatars import forget_avatar
+from .models import (Content, Detail, Groupconfig, Plantform, RSSAvatarCache,
+                     RSSFeedCache, Subscribe, User)
 
 
 class DetailManager:
@@ -229,11 +230,14 @@ class UserManager:
 
     @classmethod
     async def delete_id(cls, session: async_scoped_session, id: str) -> bool:
-        """删除数据"""
+        """删除账号和头像，避免重新添加同名账号时用到旧图。"""
         lanmsg = await cls.get_Sign_by_student_id(session, id)
         if lanmsg:
+            await session.execute(delete(RSSAvatarCache).where(RSSAvatarCache.account_id == id))
+            await session.execute(update(RSSFeedCache).where(RSSFeedCache.account_id == id).values(avatar_url=None))
             await session.delete(lanmsg)
             await session.commit()
+            forget_avatar(id)
             return True
         return False
 

@@ -41,6 +41,28 @@ class MediaMemoryBoundsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, '压缩'):
                 await qq_utils.download_image('https://example.invalid/image', client)
 
+    async def test_avatar_never_follows_redirect_and_bounds_stream_without_length(self):
+        requests = []
+
+        class Oversize(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'four'
+                yield b'!'
+                raise AssertionError('stop as soon as the avatar exceeds the byte budget')
+
+        def response(request):
+            requests.append(request.url.path)
+            if request.url.path == '/redirect':
+                return httpx.Response(302, headers={'Location': '/not-allowed'})
+            return httpx.Response(200, headers={'Content-Type': 'image/png'}, stream=Oversize())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response), follow_redirects=True) as client:
+            for path in ('/redirect', '/large'):
+                with self.assertRaises(ValueError):
+                    await qq_utils.download_image('https://example.invalid' + path, client,
+                                                  max_bytes=4, allow_redirects=False)
+        self.assertEqual(requests, ['/redirect', '/large'])
+
     async def test_cancelled_image_transfer_releases_capacity(self):
         entered = asyncio.Event()
 

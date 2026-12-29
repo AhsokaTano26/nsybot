@@ -30,6 +30,8 @@ REAL_SLEEP = asyncio.sleep
 
 
 class RecordingBot:
+    self_id = "rss-bot"
+
     def __init__(self):
         self.failed_groups = set()
         self.failed_types = set()
@@ -45,7 +47,7 @@ class RecordingBot:
         return {"id": "sent-message"}
 
 
-class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
+class RSSDeliveryCase(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.test_root = tempfile.TemporaryDirectory(prefix="nsybot-rss-delivery-")
@@ -56,7 +58,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         cls.test_root.cleanup()
 
     async def asyncSetUp(self):
-        from nsy.plugins.rssget import functions, models
+        from nsy.plugins.rssget import avatars, functions, models
 
         update_text = importlib.import_module("nsy.plugins.rssget.update_text")
 
@@ -76,12 +78,15 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.patches = [
             patch.object(qq_utils, "active_message_limiter", qq_utils.ActiveMessageLimiter(0, 0)),
+            patch.object(qq_utils, "_image_capacity", asyncio.Semaphore(1)),
             patch.object(self.rss, "_refresh_lock", asyncio.Lock()),
             patch.object(self.rss, "_collection_lock", asyncio.Lock()),
             patch.object(self.rss, "_delivery_cache", {}, create=True),
             patch.object(self.rss, "_source_notice_lock", asyncio.Lock(), create=True),
             patch.object(self.rss, "_hub_notice_lock", asyncio.Lock(), create=True),
             patch.object(functions, "_msg_semaphore", asyncio.Semaphore(3)),
+            patch.dict(avatars._avatars, clear=True),
+            patch.object(avatars, "get_session", self.sessions),
             patch.object(self.rss, "get_session", self.sessions),
             patch.object(functions, "get_session", self.sessions),
             patch.object(update_text, "get_session", self.sessions),
@@ -152,6 +157,39 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 ~self.models.Detail.id.startswith("rss-init:"),
             ))).all())
 
+
+class RSSDeliveryTests(RSSDeliveryCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from nsy import rss_card
+        try:
+            rss_card.fonts()
+            self.cards = True
+        except rss_card.CardUnavailable:
+            self.cards = False
+        self.layout = self.enterContext(patch.object(rss_card, "layout_body", wraps=rss_card.layout_body))
+
+    def article_groups(self, photos=0):
+        """短文按群逐篇核对，卡片和链接必须配对，不能将配图误计为正文。"""
+        by_group = {}
+        for group, message in self.bot.sent:
+            by_group.setdefault(group, []).append(message)
+        result = []
+        expected = ["file_image"] * self.cards + ["markdown"] + ["file_image"] * photos
+        for group, messages in by_group.items():
+            for start in range(0, len(messages), len(expected)):
+                article = messages[start:start + len(expected)]
+                self.assertEqual([m.type for m in article], expected)
+                if self.cards:
+                    self.assertTrue(article[0].data["content"].startswith(b"\x89PNG\r\n\x1a\n"))
+                    self.assertTrue(article[1].data["markdown"].content.startswith("[查看原文]("))
+                else:
+                    self.assertIn("> ", article[0].data["markdown"].content)
+                for photo in article[1 + self.cards:]:
+                    self.assertEqual(photo.data["content"], b"image")
+                result.append(group)
+        return result
+
     async def test_send_text_sends_images_without_a_separate_count_notice(self):
         content = {
             "username": "测试", "text": "正文", "time": "2026-10-13 20:00",
@@ -170,11 +208,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await self.functions.rss_get().send_text(
                     "group-a", content, 0, False, False, group_config,
                 )
-                self.assertEqual(
-                    [message.type for _, message in self.bot.sent],
-                    ["markdown", "file_image", "file_image"],
-                )
-                self.assertIn("正文", str(self.bot.sent[0][1]))
+                self.assertEqual(self.article_groups(photos=2), ["group-a"])
+                self.assertEqual(self.layout.call_args.args[0].original, "正文")
 
     async def test_failed_qq_delivery_does_not_create_dedup_record_and_is_retried(self):
         await self.seed()
@@ -183,24 +218,24 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.details(), [])
         self.bot.failed_groups.clear()
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
         self.assertEqual(len(await self.details()), 1)
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1, "成功发送后的动态不应重复推送")
+        self.assertEqual(len(self.article_groups()), 1, "成功发送后的动态不应重复推送")
 
     async def test_successful_scheduled_refresh_sends_to_subscribed_group(self):
         await self.seed()
         await self.run_scheduled()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-a"])
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(self.article_groups(), ["group-a"])
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
         self.assertEqual(len(await self.details()), 1)
 
     async def test_repeated_guid_in_same_feed_is_only_sent_once(self):
         await self.seed()
         self.feed.entries.append(self.feed.entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
         self.assertEqual(len(await self.details()), 1)
 
     async def test_self_reposts_disabled_by_group_configuration_remain_filtered(self):
@@ -214,7 +249,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.seed(("group-a", "group-b"))
         self.bot.failed_groups.add("group-a")
         await self.run_scheduled()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-b"])
+        self.assertEqual(self.article_groups(), ["group-b"])
         records = await self.details()
         self.assertEqual(len(records), 1)
         self.assertTrue(records[0].id.endswith("-group-b"))
@@ -229,8 +264,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         new_feed = feedparser.parse(RSS_FEED.replace("post-1", "post-2").replace("第一篇正文", "第二篇正文"))
         self.feed.entries.insert(0, new_feed.entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第二篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第二篇正文")
         self.assertEqual(len(await self.details()), 2)
 
     async def test_startup_silences_only_groups_without_a_success_in_twenty_minutes(self):
@@ -252,7 +287,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             clock.now.return_value = now
             await self.run_scheduled()
             self.assertCountEqual(
-                [group for group, _ in self.bot.sent], ["recent"] * 4 + ["boundary"] * 4,
+                self.article_groups(), ["recent"] * 4 + ["boundary"] * 4,
             )
             self.assertFalse(self.functions.config.if_first_time_start)
             self.bot.sent.clear()
@@ -260,7 +295,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             # 即使下一轮间隔一小时，也应正常推送，且不补发首轮的旧文章。
             clock.now.return_value = now + timedelta(hours=1)
             await self.run_scheduled()
-        self.assertCountEqual([group for group, _ in self.bot.sent], list(groups))
+        self.assertCountEqual(self.article_groups(), list(groups))
 
     async def test_stale_restart_reseeds_previously_initialized_subscription(self):
         await self.seed()
@@ -278,11 +313,11 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.rss, "datetime", wraps=datetime) as clock:
             clock.now.return_value = now
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1, "重启首轮不能补发停机期间积压的文章")
+        self.assertEqual(len(self.article_groups()), 1, "重启首轮不能补发停机期间积压的文章")
         self.assertEqual(len(await self.details()), 5)
         self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", "post-6")).entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 2)
+        self.assertEqual(len(self.article_groups()), 2)
 
     async def test_signal_no_bypasses_startup_silence(self):
         await self.seed()
@@ -299,7 +334,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(FinishedException):
                 await self.rss.signal_on.handlers[0].call()
         await self.run_scheduled()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-a"])
+        self.assertEqual(self.article_groups(), ["group-a"])
 
     async def test_group_config_accepts_three_options_and_legacy_fourth_option(self):
         event = GroupMessageCreateEvent.model_validate({
@@ -338,8 +373,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.functions, "fetch_feed", AsyncMock(side_effect=[{"entries": [], "error": "HTTP 503"}, self.feed]),
         ):
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
 
     async def test_first_working_backup_is_not_overwritten_by_later_failure(self):
         await self.seed()
@@ -347,7 +382,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.functions, "fetch_feed", AsyncMock(side_effect=[{"entries": []}, self.feed, {"entries": [], "error": "HTTP 503"}]),
         ):
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_missing_rss_fields_do_not_block_valid_articles(self):
         await self.seed()
@@ -356,16 +391,16 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.feed = feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}"))
                 for field in fields:
                     self.feed.entries[0].pop(field, None)
-                before = len(self.bot.sent)
+                before = len(self.article_groups())
                 await self.run_scheduled()
-                self.assertEqual(len(self.bot.sent), before + 1)
+                self.assertEqual(len(self.article_groups()), before + 1)
 
     async def test_malformed_entry_does_not_abort_later_valid_entries(self):
         await self.seed()
         self.feed.entries.insert(0, feedparser.FeedParserDict())
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
 
     async def test_translation_failure_still_delivers_original_article(self):
         await self.seed()
@@ -375,16 +410,15 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(PLATFORMS[0], "main", AsyncMock(side_effect=RuntimeError("translation unavailable"))):
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
 
     async def test_media_and_html_duplicate_image_is_only_sent_once(self):
         await self.seed()
         self.feed.entries[0]["media_content"] = [{"type": "image/jpeg", "url": "https://example.com/image.jpg"}]
         self.feed.entries[0]["summary"] += '<img src="https://example.com/image.jpg">'
         await self.run_scheduled()
-        images = [message for _, message in self.bot.sent if message.type == "file_image"]
-        self.assertEqual(len(images), 1)
+        self.assertEqual(self.article_groups(photos=1), ["group-a"])
 
     async def test_corrupt_cache_is_replaced_from_feed_instead_of_blocking_delivery(self):
         await self.seed()
@@ -394,19 +428,17 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 text="旧缓存", image_num="1", images="broken", link="https://example.com/post-1",
             ))
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
 
     async def test_image_delivery_does_not_replay_body_or_images_on_next_refresh(self):
         await self.seed()
         self.feed.entries[0]["summary"] += '<img src="https://example.com/image.jpg">'
         await self.run_scheduled()
         self.assertEqual(len(await self.details()), 1)
-        self.assertEqual(
-            [message.type for _, message in self.bot.sent], ["markdown", "file_image"],
-        )
+        self.assertEqual(self.article_groups(photos=1), ["group-a"])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 2)
+        self.assertEqual(self.article_groups(photos=1), ["group-a"])
 
     async def test_terminal_image_failure_warns_without_replaying_delivered_body(self):
         await self.seed()
@@ -426,7 +458,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.before_send = delay
         await asyncio.gather(self.run_scheduled(), self.rss.refresh_article())
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_shared_guid_across_concurrent_users_is_only_sent_once(self):
         await self.seed()
@@ -439,7 +471,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.before_send = delay
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_existing_subscription_pushes_all_new_entries_after_restart(self):
         await self.seed()
@@ -449,7 +481,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             entry = feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}")).entries[0]
             self.feed.entries.insert(0, entry)
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 5)
+        self.assertEqual(len(self.article_groups()), 5)
         self.assertEqual(len(await self.details()), 5)
 
     async def test_configured_three_article_window_silently_records_older_updates(self):
@@ -457,15 +489,15 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for index in range(2, 8):
             self.feed.entries.append(feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}")).entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 3)
+        self.assertEqual(len(self.article_groups()), 3)
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 3, "初次订阅的较旧文章不应以后突然补发")
+        self.assertEqual(len(self.article_groups()), 3, "初次订阅的较旧文章不应以后突然补发")
         for index in range(8, 12):
             self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}")).entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 6)
+        self.assertEqual(len(self.article_groups()), 6)
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 6, "窗口外文章以后也不补发")
+        self.assertEqual(len(self.article_groups()), 6, "窗口外文章以后也不补发")
 
     async def test_failed_article_retries_after_newer_posts_arrive_in_unlimited_mode(self):
         await self.seed()
@@ -475,7 +507,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for index in range(2, 6):
             self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}")).entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 5)
+        self.assertEqual(len(self.article_groups()), 5)
 
     async def test_baseline_and_filtered_entries_are_not_counted_as_delivered(self):
         await self.seed()
@@ -492,7 +524,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             ))
         self.functions.config.if_first_time_start = True
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_database_commit_failure_does_not_poison_other_groups(self):
         await self.seed(("group-a", "group-b"))
@@ -509,7 +541,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.before_send = concurrent_commit
         await self.run_scheduled()
-        self.assertIn("group-b", [group for group, _ in self.bot.sent])
+        self.assertIn("group-b", self.article_groups())
         self.assertEqual(len(await self.details()), 2)
 
     async def test_hanging_translation_times_out_and_preserves_original(self):
@@ -532,8 +564,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 id="f4ca36d5f89b9cee0d56a005f9966bee", text="旧缓存", image_num="1", images="[",
             ))
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
-        self.assertIn("第一篇正文", str(self.bot.sent[0][1]))
+        self.assertEqual(len(self.article_groups()), 1)
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
 
     async def test_startup_silences_new_group_without_successful_delivery(self):
         await self.seed()
@@ -542,10 +574,10 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             session.add(self.models.Subscribe(id="account-group-b", username="account", group="group-b"))
         self.functions.config.if_first_time_start = True
         await self.run_scheduled()
-        self.assertNotIn("group-b", [group for group, _ in self.bot.sent])
+        self.assertNotIn("group-b", self.article_groups())
         self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", "post-2")).entries[0])
         await self.run_scheduled()
-        self.assertEqual([group for group, _ in self.bot.sent].count("group-b"), 1)
+        self.assertEqual(self.article_groups().count("group-b"), 1)
 
     async def test_self_repost_filter_takes_precedence_over_forward_filter(self):
         await self.seed()
@@ -568,7 +600,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.sent, [], "首次有效抓取建立基线，不应补发历史文章")
         self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", "post-2")).entries[0])
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_initialization_database_failure_is_isolated_to_its_group(self):
         from sqlalchemy import text
@@ -584,7 +616,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 BEGIN SELECT RAISE(FAIL, 'simulated baseline database failure'); END
             """))
         await self.run_scheduled()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-b"] * 3)
+        self.assertEqual(self.article_groups(), ["group-b"] * 3)
 
     async def test_overlapping_baselines_for_concurrent_users_do_not_drop_latest_posts(self):
         await self.seed(push_limit=3)
@@ -607,7 +639,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.rss.DetailManager, "get_existing_ids", slow_lookup,
         ):
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 6)
+        self.assertEqual(len(self.article_groups()), 6)
         self.assertEqual(len(await self.details()), 8, "两来源各自保留历史基线，六篇新文章均送达")
 
     async def test_other_sources_baseline_does_not_suppress_failed_article_retry(self):
@@ -640,7 +672,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.run_scheduled()
             self.bot.failed_groups.clear()
             await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1, "其他来源过滤的同 GUID 不应让原来源永久漏发")
+        self.assertEqual(len(self.article_groups()), 1, "其他来源过滤的同 GUID 不应让原来源永久漏发")
 
     async def test_per_group_article_limits_default_one_three_and_unlimited(self):
         await self.seed(("default", "three", "all"), push_limit=None)
@@ -650,7 +682,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.feed.entries.append(feedparser.parse(RSS_FEED.replace("post-1", f"post-{index}")).entries[0])
         await self.run_scheduled()
         self.assertCountEqual(
-            [group for group, _ in self.bot.sent], ["default"] + ["three"] * 3 + ["all"] * 6,
+            self.article_groups(), ["default"] + ["three"] * 3 + ["all"] * 6,
         )
         self.bot.sent.clear()
         await self.configure_group("推送数量 0", "default")
@@ -658,7 +690,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.sent, [], "扩大窗口不能补发之前已静默登记的旧文章")
         self.feed.entries.insert(0, feedparser.parse(RSS_FEED.replace("post-1", "post-7")).entries[0])
         await self.run_scheduled()
-        self.assertCountEqual([group for group, _ in self.bot.sent], ["default", "three", "all"])
+        self.assertCountEqual(self.article_groups(), ["default", "three", "all"])
 
     async def test_named_group_settings_preserve_other_options_and_limit(self):
         await self.configure_group("推送数量 5")
@@ -698,7 +730,9 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "text": original, "trans_text": translated,
             "images": ["https://example.com/one.jpg", "https://example.com/two.jpg"],
         }
-        await self.functions.rss_get().send_text("group-a", content, 1, False, False)
+        settings = self.models.Groupconfig(if_need_trans=True, if_need_self_trans=False,
+                                           if_need_translate=True, include_original=True)
+        await self.functions.rss_get().send_text("group-a", content, 1, False, False, settings)
         kinds = [message.type for _, message in self.bot.sent]
         self.assertEqual(kinds[-2:], ["file_image", "file_image"])
         self.assertTrue(all(kind == "markdown" for kind in kinds[:-2]))
@@ -724,7 +758,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.functions.rss_get, "send_text", concurrent_send):
             await self.run_scheduled()
-        self.assertCountEqual([group for group, _ in self.bot.sent], ["group-a", "group-b"])
+        self.assertCountEqual(self.article_groups(), ["group-a", "group-b"])
 
     async def test_accounts_complete_in_order_with_random_gap_between_them(self):
         await self.seed()
@@ -774,8 +808,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         async def fail_second_page(**kwargs):
             nonlocal attempts
             attempts += 1
-            if attempts == 2:
-                raise RuntimeError("second page failed")
+            if attempts == 2 or (self.cards and attempts == 3):
+                raise RuntimeError("second page and its text fallback failed")
             return await send(**kwargs)
 
         with patch.object(self.bot, "send_to_group", fail_second_page), patch.object(
@@ -786,7 +820,8 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in self.functions.asyncio.sleep.await_args_list], [9])
         records = await self.details()
         self.assertEqual(len(records), 1, "未发完全部正文页的文章不能记为成功")
-        self.assertIn("第一篇正文", str(self.bot.sent[-1][1]))
+        self.assertEqual(self.layout.call_args.args[0].original, "第一篇正文")
+        self.assertIn("post-2)", self.bot.sent[-1][1].data["markdown"].content)
 
     async def test_manual_fresh_and_cached_articles_share_group_lock_and_send_limiter(self):
         from nsy import qq_utils
@@ -798,7 +833,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "content": "rss account", "group_id": "group-a", "group_openid": "group-a",
             "author": {"id": "member", "member_openid": "member", "bot": False, "member_role": "member"},
         })
-        cached_read, cache_write = self.rss.get_text, self.rss.update_text
+        load_article = self.rss.load_article
         now = 0.0
 
         async def advance(seconds):
@@ -809,27 +844,31 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for cached in (False, True):
             with self.subTest(cached=cached):
                 prepared = asyncio.Event()
-                replies, sent_at = [], []
+                replies, sent_at, routes = [], [], []
 
-                async def read_content(article_id):
-                    content = await cached_read(article_id)
+                async def read_content(*args):
+                    content = await load_article(*args)
                     prepared.set()
                     return content
 
-                async def write_content(content):
-                    result = await cache_write(content)
-                    prepared.set()
-                    return result
+                async def active(*, group_openid, message):
+                    self.assertEqual(group_openid, "group-a")
+                    routes.append("active")
+                    replies.append(message)
+                    sent_at.append(now)
 
                 async def reply(message):
+                    routes.append("reply")
                     replies.append(message)
                     sent_at.append(now)
 
                 with patch.object(self.rss, "fetch_feed", AsyncMock(return_value=self.feed)), patch.object(
-                    self.rss, "get_text", read_content,
-                ), patch.object(self.rss, "update_text", write_content), patch.object(
+                    self.rss, "load_article", read_content,
+                ), patch.object(
                     self.rss, "download_image", AsyncMock(return_value=(b"original-image", "original.jpg")),
                 ), patch.object(self.rss.rss_cmd, "send", reply), patch.object(
+                    self.bot, "send_to_group", active,
+                ), patch.object(
                     qq_utils, "active_message_limiter", limiter,
                 ):
                     async with self.functions._delivery_lock("rss-group:group-a"):
@@ -841,10 +880,18 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         self.addAsyncCleanup(finish_query)
                         await asyncio.wait_for(prepared.wait(), 1)
                         self.assertEqual(replies, [], "手动全文不能插进同群另一篇文章中")
-                    await asyncio.wait_for(task, 1)
+                    await asyncio.wait_for(task, 8)
                 self.assertGreater(len(replies), 2)
-                self.assertEqual(replies[-1].type, "file_image")
-                self.assertTrue(all(message.type == "markdown" for message in replies[:-1]))
+                if self.cards:
+                    self.assertGreater(len(replies), 5)
+                self.assertEqual(routes, ["reply"] * min(5, len(routes)) + ["active"] * (len(routes) - 5))
+                self.assertEqual(replies[-1].data["content"], b"original-image")
+                if self.cards:
+                    self.assertTrue(all(m.type == "file_image" for m in replies[:-2]))
+                    self.assertEqual(replies[-2].data["markdown"].content,
+                                     "[查看原文](https://example.com/post-1)")
+                else:
+                    self.assertTrue(all(m.type == "markdown" for m in replies[:-1]))
                 self.assertTrue(all(later - earlier >= 3.1 - 1e-9 for earlier, later in zip(sent_at, sent_at[1:])))
 
     async def test_full_feed_is_cached_before_group_window_and_startup_silence(self):
@@ -904,7 +951,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.functions, "fetch_feed", AsyncMock(side_effect=AssertionError("推送不得抓 RSS"))):
             await push()
             await push()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-a"])
+        self.assertEqual(self.article_groups(), ["group-a"])
 
     async def test_x_rotation_continues_across_scheduled_rounds_refresh_and_manual_commands(self):
         await self.enable_twitter()
@@ -1012,7 +1059,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.functions.config.if_first_time_start)
         self.feed = feedparser.parse(RSS_FEED.replace("post-1", "post-2"))
         await self.run_scheduled()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_restart_waits_for_fresh_snapshot_before_initializing_groups(self):
         await self.seed()
@@ -1040,7 +1087,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             cached = await session.get(self.models.RSSFeedCache, "account")
             self.assertEqual((cached.entries, cached.collected_at), before)
         await self.rss.auto_push_func()
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def test_one_broken_feed_does_not_stop_other_accounts(self):
         await self.seed(groups=())
@@ -1305,9 +1352,9 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
             session.add(self.models.Subscribe(id="other-group-a", username="other", group="group-a"))
         await self.run_scheduled()
         self.functions.asyncio.sleep.reset_mock()
-        before = len(self.bot.sent)
+        before = len(self.article_groups())
         await self.rss.auto_push_func()
-        self.assertEqual(len(self.bot.sent), before)
+        self.assertEqual(len(self.article_groups()), before)
         self.assertEqual(self.functions.asyncio.sleep.await_count, 0, "空闲推送检查不能逐账号等待")
 
     async def test_qq_send_does_not_hold_a_database_connection(self):
@@ -1319,7 +1366,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.before_send = observe
         await self.run_scheduled()
-        self.assertEqual(connections, [0], "QQ I/O 期间必须释放外层数据库会话")
+        self.assertEqual(connections, [0] * (1 + self.cards), "QQ I/O 期间必须释放外层数据库会话")
 
     async def test_identical_collection_does_not_invalidate_completed_delivery(self):
         await self.seed()
@@ -1340,7 +1387,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.bot.failed_groups.clear()
         await self.rss.auto_push_func()
         await self.rss.auto_push_func()
-        self.assertEqual([group for group, _ in self.bot.sent], ["group-a"])
+        self.assertEqual(self.article_groups(), ["group-a"])
 
     async def enable_twitter(self):
         await self.seed(groups=())
@@ -1996,7 +2043,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ))
         with patch.object(format_json.PLATFORMS[0], "main", AsyncMock(return_value="译文")):
             await self.run_scheduled()
-        self.assertEqual([message.type for _, message in self.bot.sent], ["markdown", "file_image"])
+        self.assertEqual(self.article_groups(photos=1), ["group-a"])
         async with self.sessions() as session:
             cached = list((await session.scalars(select(self.models.Content))).all())
         self.assertIn("https://example.com/attachment.jpg", cached[0].images)
@@ -2021,7 +2068,7 @@ class RSSDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.trans_text for row in cached if row.link.endswith("post-1")], ["保留译文"])
         self.assertEqual([row.trans_text for row in cached if row.link.endswith("older")], [None])
         self.assertEqual(translator.main.await_count, 1)
-        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(len(self.article_groups()), 1)
 
     async def _group_configs(self):
         async with self.sessions() as session:

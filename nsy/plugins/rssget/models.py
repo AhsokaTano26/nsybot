@@ -1,5 +1,5 @@
 from nonebot_plugin_orm import Model
-from sqlalchemy import Column, String, Text, DateTime, BOOLEAN, CheckConstraint, ForeignKey, Integer
+from sqlalchemy import Column, String, Text, DateTime, BOOLEAN, CheckConstraint, ForeignKey, Integer, LargeBinary
 
 
 class Detail(Model):
@@ -54,8 +54,20 @@ class RSSFeedCache(Model):
     __tablename__ = "rss_feed_cache"
     account_id = Column(String(255), primary_key=True, nullable=False)
     entries = Column(Text, nullable=False)
+    avatar_url = Column(String(512), nullable=True)
     digest = Column(String(64), nullable=False)
     collected_at = Column(DateTime, nullable=False)
+
+
+class RSSAvatarCache(Model):
+    """每个账号最近一次验证通过的头像，与文章及图片索引分开存放。"""
+
+    __tablename__ = "rss_avatar_cache"
+    account_id = Column(String(255), primary_key=True, nullable=False)
+    platform = Column(String(255), primary_key=True, nullable=False)
+    source_url = Column(String(512), nullable=False)
+    thumbnail = Column(LargeBinary, nullable=False)
+    fetched_at = Column(DateTime, nullable=False)
 
 
 class RSSSourceStatus(Model):
@@ -119,6 +131,8 @@ class Groupconfig(Model):
     if_need_trans = Column(BOOLEAN, nullable=False)
     if_need_self_trans = Column(BOOLEAN, nullable=False)
     if_need_translate = Column(BOOLEAN, nullable=False)
+    # 翻译关闭时只发原文，开启时由此列区分仅译文和双语。
+    include_original = Column(BOOLEAN, nullable=False, default=False, server_default="0")
     # 图片数量提示已停用；保留旧列以兼容已有数据库。
     if_need_photo_num_mention = Column(BOOLEAN, nullable=False)
     # 旧版 OneBot 合并转发的遗留列；为兼容现有数据库保留，不再参与配置或发送逻辑。

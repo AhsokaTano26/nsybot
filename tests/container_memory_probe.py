@@ -8,6 +8,7 @@ import asyncio
 import base64
 import importlib
 import json
+from io import BytesIO
 from pathlib import Path
 import sqlite3
 import sys
@@ -17,13 +18,14 @@ from unittest.mock import patch
 
 import httpx
 import nonebot
+from PIL import Image
 from sqlalchemy import func, select, update
 from datetime import datetime, timezone
 
 from docker._main import app
-from nsy import qq_utils
+from nsy import qq_utils, rss_card
 from nsy.plugins import rssget as rss
-from nsy.plugins.rssget import functions, models
+from nsy.plugins.rssget import avatars, functions, models
 from nsy.plugins.rssget.ingest_queue import IngestQueueManager
 from nsy.plugins.rssget.state_machines import WriteOutcome
 from nonebot_plugin_orm import get_session
@@ -38,6 +40,9 @@ rss.scheduler.remove_all_jobs()
 
 PHASE = 0
 SENDS = 0
+CARD_PAGES = 0
+ARTICLE_LINKS = 0
+AVATAR_DOWNLOADS = 0
 CGROUP = Path('/sys/fs/cgroup')
 REPORT = {'python_sqlite': sqlite3.sqlite_version, 'python': sys.version.split()[0],
           'architecture': platform.machine(), 'interval_seconds': 1200, 'cases': []}
@@ -63,7 +68,8 @@ def xml(account, posts=20, body_bytes=8192, dense=False):
         f'<link>https://x.com/{account}/status/{PHASE * 100000 + i + 1}</link>'
         '<pubDate>Tue, 13 Oct 2026 12:00:00 GMT</pubDate>'
         f'<description><![CDATA[{body}]]></description></item>' for i in range(posts))
-    return f'<rss version="2.0"><channel><title>{account}</title>{items}</channel></rss>'.encode()
+    icon = f'<image><url>https://pbs.twimg.com/profile_images/{account}/avatar.png</url></image>'
+    return f'<rss version="2.0"><channel><title>{account}</title>{icon}{items}</channel></rss>'.encode()
 
 
 class ImageStream(httpx.AsyncByteStream):
@@ -74,6 +80,13 @@ class ImageStream(httpx.AsyncByteStream):
 
 
 def remote(request):
+    global AVATAR_DOWNLOADS
+    if request.url.path.endswith('/avatar.png'):
+        AVATAR_DOWNLOADS += 1
+        # 接近 200 万像素的输入，缩小后才允许缓存。
+        with Image.new('RGB', (1400, 1400), '#23815A') as photo, BytesIO() as data:
+            photo.save(data, 'PNG')
+            return httpx.Response(200, headers={'Content-Type': 'image/png'}, content=data.getvalue())
     if request.url.path.endswith('image.png'):
         return httpx.Response(200, headers={'Content-Type': 'image/png'}, stream=ImageStream())
     return httpx.Response(200, content=xml(request.url.path.rsplit('/', 1)[-1]))
@@ -83,9 +96,14 @@ class Bot:
     self_id = 'memory-fixture'
 
     async def send_to_group(self, *, message, **kwargs):
-        global SENDS
+        global SENDS, CARD_PAGES, ARTICLE_LINKS
         SENDS += 1
+        if message.type == 'markdown' and message.data['markdown'].content.startswith('[查看原文]('):
+            ARTICLE_LINKS += 1
         if message.type == 'file_image':
+            if message.data['file_name'].startswith('rss-card-'):
+                assert message.data['content'].startswith(b'\x89PNG\r\n\x1a\n')
+                CARD_PAGES += 1
             # Same base64/string pressure as official QQ file upload; no network.
             encoded = base64.b64encode(message.data['content']).decode()
             await asyncio.sleep(.001)
@@ -115,7 +133,12 @@ async def probe():
         bot = Bot()
         cfg = functions.config.model_copy(update={'rsshub_host': 'https://fixture.invalid', 'rsshub_host_back': []})
         async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as client:
-            with patch.object(functions, 'config', cfg), patch.object(rss, 'config', cfg), patch.object(
+            read_image = qq_utils.download_image
+
+            async def read_avatar(url, **kwargs):
+                return await read_image(url, client, **kwargs)
+
+            with patch.object(qq_utils, 'download_image', read_avatar), patch.object(functions, 'config', cfg), patch.object(rss, 'config', cfg), patch.object(
                 functions.NetworkManager, 'get_client', return_value=client,
             ), patch.object(functions, 'get_bot', return_value=bot), patch.object(rss, 'get_bot', return_value=bot), patch.object(
                 qq_utils, 'active_message_limiter', qq_utils.ActiveMessageLimiter(0, 0),
@@ -133,7 +156,11 @@ async def probe():
                     sample(f'cycle_{phase}_collect_and_push', started)
                 assert await count(models.Content) == 800
                 assert await count(models.ImageSync) == 800
+                assert await count(models.RSSAvatarCache) == 20
+                assert AVATAR_DOWNLOADS == 20, AVATAR_DOWNLOADS
                 assert await count(models.RSSIngestQueue) == 0
+                # 20 accounts x two groups. Each long article has multiple cards but just one link.
+                assert ARTICLE_LINKS == 40 and CARD_PAGES > ARTICLE_LINKS, (ARTICLE_LINKS, CARD_PAGES)
 
                 async def pages():
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://internal') as api_client:
@@ -192,6 +219,41 @@ async def probe():
                 started = time.monotonic()
                 await asyncio.gather(pages(), pages(), *(functions.rss_get().send_qq_image('https://fixture.invalid/image.png', 'g1') for _ in range(3)))
                 sample('post_warm_api_and_10MiB_images', started)
+                # 同一个已预热的进程内，核对双语长文、彩色表情和四张原图的手动续发。
+                before = SENDS, CARD_PAGES, ARTICLE_LINKS
+                replies = 0
+
+                async def passive(message):
+                    nonlocal replies
+                    replies += 1
+                    assert replies <= 5
+                    return await bot.send_to_group(group_openid='g1', message=message)
+
+                async def download(url):
+                    return await read_image(url, client)
+
+                avatars._avatars.clear()
+                content = {
+                    'username': '测试账号❄️', 'account': 'fixture0', 'platform': 'Twitter',
+                    'avatar_url': 'https://pbs.twimg.com/profile_images/fixture0/avatar.png',
+                    'article_mode': rss_card.BOTH, 'link': 'https://x.com/fixture/status/123',
+                    'text': 'みかんをいただきました！🍊\nとてもおいしかったです。 #お知らせ\n' * 48,
+                    'images': [f'https://fixture.invalid/{n}/image.png' for n in range(4)],
+                }
+                started = time.monotonic()
+                with patch.object(rss.rss_cmd, 'send', passive), patch.object(rss, 'download_image', download):
+                    await asyncio.gather(pages(), rss._send_rss_article(
+                        'g1', content, '收到了一箱橘子！🍊\n特别好吃，谢谢大家！ #近况\n' * 48,
+                    ))
+                manual_cards = CARD_PAGES - before[1]
+                assert manual_cards > 1 and ARTICLE_LINKS == before[2] + 1
+                assert replies == 5 and SENDS == before[0] + manual_cards + 1 + 4
+                assert AVATAR_DOWNLOADS == 20
+                assert avatars._avatars[('fixture0', 'Twitter')].image is not None
+                REPORT.update(manual_cards=manual_cards, manual_active=SENDS - before[0] - replies,
+                              avatar_downloads=AVATAR_DOWNLOADS, cached_avatars=await count(models.RSSAvatarCache))
+                sample('bilingual_manual_emoji_and_four_10MiB_images', started)
+
                 entry = {'summary': 'x' * (300 * 1024), 'link': 'https://x.com/fixture/status/9999999'}
                 async with get_session() as session, session.begin():
                     await IngestQueueManager.stage(session, [(entry, 'oversized')], 'fixture')
@@ -200,7 +262,8 @@ async def probe():
                     queued = await session.get(models.RSSIngestQueue, 'oversized')
                     assert queued is not None and queued.last_error == 'EntryTooLarge'
                 sample('oversized_entry_retained')
-        REPORT.update(ok=True, sends=SENDS, content=await count(models.Content), indexed=await count(models.ImageSync))
+        REPORT.update(ok=True, sends=SENDS, card_pages=CARD_PAGES, article_links=ARTICLE_LINKS,
+                      content=await count(models.Content), indexed=await count(models.ImageSync))
     except BaseException as exc:
         import traceback
         traceback.print_exc()

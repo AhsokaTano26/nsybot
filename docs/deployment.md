@@ -24,7 +24,9 @@ docker compose logs -f nonebot
 
 生产 Compose 固定每 20 分钟采集，使用单个 Gunicorn worker，整个容器内存上限为 **300,000,000 字节（300 MB）**，且禁止额外 swap。Gunicorn 配置也固定为一个 worker，避免多进程重复执行定时任务。资源边界、状态机和容器验证方法见 [性能与资源预算](performance.md)。
 
-本次迁移增加 `rss_twitter_hub` 和 `rss_twitter_hub_notice`。前者保存各实例的停用、失败与冷却状态，后者保存 QQ 运维群待发报告。已有的账号窗口、文章、图片游标、群推送记录、入库补偿队列和 Kuma 上报记录均保留。单实例故障和整体采集状态分开报告，详见 [RSS 说明](rss.md#twitter-限流与上下线通知)。
+[RSS 正文卡片](rss.md#正文与图片投递)的迁移 `c7d6a584bf12` 新增 `Group_config.include_original` 和 `rss_feed_cache.avatar_url`。后续迁移 `f61c5ea109be` 创建头像缓存表 `rss_avatar_cache`，与现有 SQLite 数据一起持久化。已关闭翻译的群保留仅原文，其他群默认仅译文。Docker 镜像已包含中日文字体、彩色表情字体和组合字符排版库，升级时需要使用新镜像。
+
+`rss_twitter_hub` 和 `rss_twitter_hub_notice` 分别保存各实例的停用、失败与冷却状态和 QQ 运维群待发报告。已有的账号窗口、文章、图片游标、群推送记录、入库补偿队列和 Kuma 上报记录均保留。单实例故障和整体采集状态分开报告，详见 [RSS 说明](rss.md#twitter-限流与上下线通知)。
 
 发布镜像为 [tano26/nsybot:latest](https://hub.docker.com/r/tano26/nsybot/tags)，也可从当前代码构建：
 
@@ -65,7 +67,8 @@ docker compose up -d
 | `RSS_ENTRY_MAX_BYTES` | 单条原始 JSON 上限，默认 `262144`（256 KiB），最多 1 MiB |
 | `RSS_INGEST_RETRY_MAX_BYTES` | 每批补偿加载的原始数据上限，默认 4 MiB，最多 8 MiB |
 | `RSS_INGEST_RETRY_MAX_SECONDS` | 每批补偿处理时间预算，默认 1 秒，最多 5 秒；在条目之间检查 |
-| `API_KEY` / `MODEL_NAME` | DeepSeek API Key 与翻译模型名 |
+| `TRANS_PLATFORM` | 自动推送和手动查询共用翻译服务。0 为默认 DeepSeek，1 为 Ollama，2 为阿里，3 为百度 |
+| `API_KEY` / `MODEL_NAME` | 翻译服务密钥与模型名。阿里和百度还需要 `SECRET_KEY` |
 | `TARGET_GROUP_OPENID` | 可选的 QQ 运维群 OpenID，接收单台实例的故障、接管和恢复报告，以及机器人原有的运维消息 |
 | `UT_URL` | 可选的 Uptime Kuma Push URL，监控 X 整体可用性。心跳间隔需覆盖采集间隔、一轮耗时和上报延迟 |
 | `BIRTHDAY_REMINDER_ENABLED` | 生日定时提醒开关，默认 `true` |
@@ -79,11 +82,13 @@ docker compose up -d
 
 nsybot 只能观察 RSSHub 的响应。若多台实例共用同一 X 账号，均匀分配到实例也可能集中到该账号。若希望按账号定位问题，请在部署记录中保留各实例与账号的对应关系。
 
-当前默认翻译器为 DeepSeek，不使用 `SECRET_KEY`。代码中还保留百度、阿里等翻译类；切换翻译器需要修改 RSS 插件中的实例，不能只靠更换密钥完成。
+切换服务前请确认对应的密钥或本地模型服务可用。修改翻译服务后重启进程，新请求按配置翻译，已缓存的有效译文仍会复用。
 
 未使用的可选配置应清空或删除示例占位值，例如 `TARGET_GROUP_OPENID`、`UT_URL`、`DETECT_URL`、`GROUP_CQU_EF`。群与成员身份使用官方 OpenID；本群所有成员可订阅，超管负责全局管理。
 
 ## 本地运行
+
+在 Debian 或 Ubuntu 上运行时，请安装 `fonts-noto-cjk`、`fonts-noto-color-emoji` 和 `libfribidi0`。macOS 可直接使用系统冬青黑体 GB 和 Apple Color Emoji。所需字体缺失时，RSS 正文会改用分页文字发送。
 
 建议使用 Python 3.12，与 Docker 镜像一致，并确认 Python 使用的 SQLite 至少为 3.43（`python -c 'import sqlite3; print(sqlite3.sqlite_version)'`）。在项目根目录执行：
 

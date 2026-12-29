@@ -19,6 +19,7 @@ class Config(BaseModel):
     api_key: str | None = None
     secret_key: str | None = None
     model_name: str | None = None
+    trans_platform: int | str | None = 0
 
     # Twitter 采集的 Uptime Kuma Push URL；通知渠道在 Kuma 中配置。
     ut_url: str | None = None
@@ -60,5 +61,8 @@ class Config(BaseModel):
 > 点击“订阅面板”或“退订面板”可按编号批量选择；也可直接发送 `订阅 <用户ID>`。
 > `rss` 与 `文章列表` 需要用户 ID，按钮会预填命令供你补充。
 > 发送 `群组配置` 查看全部设置；使用 `群组配置 翻译 开` 等命令单独修改。
+> RSS 推送和查询默认仅译文。用下方按钮或 `群组配置 正文 原文加译文` 切换全群的正文模式。
+> 没有译文时显示原文。正文卡片后发送「查看原文」链接，再逐张发送配图。
+> 手动查询从第 6 条起在本群主动续发，需允许机器人主动发言并有剩余额度。
 > 默认每个账号每轮只推送最近 1 篇；`群组配置 推送数量 0` 表示全部未发送，1–5 表示最近篇数。
 > 日元汇率：`汇率 查询` 获取一次汇率及近 7 日图表；`汇率 开启` / `汇率 关闭` 控制本群中午日报。"""

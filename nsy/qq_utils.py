@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 from contextlib import asynccontextmanager
+from io import BytesIO
 import asyncio
 import re
 import time
@@ -258,19 +259,37 @@ def _article_metadata(value: object, fallback: str = "", limit: int = 80) -> str
     return re.sub(r"([\\`*_\[\]<>])", r"\\\1", text)
 
 
+def article_link(url: object, *, limit: int = MAX_MARKDOWN_CHARS) -> str:
+    """只显示短标签，保留完整的 HTTP(S) 原址，不经过第三方短网址服务。"""
+    raw = str(url or "").strip()
+    if not raw or len(raw) > limit or "\\" in raw or re.search(r"[\x00-\x1f\x7f]", raw):
+        return ""
+    try:
+        parts = urlparse(raw)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname
+                or parts.username is not None or any(c.isspace() for c in parts.netloc)):
+            return ""
+        port = parts.port  # 非数字端口和超范围端口会抛出 ValueError。
+        if not parts.hostname.isascii():
+            host = parts.hostname.encode("idna").decode("ascii")
+            raw = parts._replace(netloc=host if port is None else f"{host}:{port}").geturl()
+        encoded = quote(raw, safe="/:?#[]@!$&'*+,;=%-._~")
+    except ValueError:
+        return ""
+    label = f"[查看原文]({encoded})"
+    return label if len(label) <= limit else ""
+
+
 def _article_header(content: dict, page: int = 1, total: int = 1) -> str:
     username = _article_metadata(content.get("username"), "未知用户")
     header = f"🐦 @{username}"
     if page == 1:
         header += f" · {_article_metadata(content.get('time'), '未知时间', 48)}"
-        link = str(content.get("link") or "")
+        link = article_link(content.get("link"), limit=1024 + len("[查看原文]()"))
         if link:
-            # Do not turn an overlong URL into an invalid, silently cut link.
-            encoded_link = quote(link, safe="/:?#[]@!$&'*+,;=%-._~") if len(link) <= 1024 else ""
-            if not encoded_link or len(encoded_link) > 1024:
-                header += " · 原文链接过长"
-            else:
-                header += f" · [查看原文]({encoded_link})"
+            header += f" · {link}"
+        elif content.get("link"):
+            header += " · 原文链接过长或无效"
     if total > 1:
         header += f" · {page}/{total}"
     return header
@@ -319,6 +338,8 @@ def article_messages(
     content: dict,
     translation: str | None = None,
     translation_source: str | None = None,
+    *,
+    translated_only: bool = False,
 ) -> list[MessageSegment]:
     """Page complete RSS text before its independently uploaded images.
 
@@ -326,7 +347,7 @@ def article_messages(
     verbatim, including blank lines, and never enter the truncating markdown
     helper used for command cards.
     """
-    sections = [("", content.get("text") or "（无正文）")]
+    sections = [] if translated_only and translation else [("", content.get("text") or "（无正文）")]
     if translation:
         sections.append((_translation_header(translation_source), translation))
 
@@ -366,7 +387,8 @@ def file_image(data: bytes, file_name: str) -> MessageSegment:
 
 
 async def download_image(
-    url: str, client: httpx.AsyncClient | None = None
+    url: str, client: httpx.AsyncClient | None = None, *,
+    max_bytes: int = MAX_IMAGE_BYTES, allow_redirects: bool = True,
 ) -> tuple[bytes, str]:
     """Download an image locally for upload, avoiding QQ's remote URL fetch."""
     owns_client = client is None
@@ -379,18 +401,20 @@ async def download_image(
         for _ in range(6):
             async with client.stream("GET", target, headers=_IMAGE_HEADERS, follow_redirects=False) as response:
                 if response.is_redirect and response.headers.get("location"):
+                    if not allow_redirects:
+                        raise ValueError("该图片不允许重定向")
                     target = urljoin(str(response.url), response.headers["location"])
                     if urlparse(target).scheme not in {"http", "https"}:
                         raise ValueError("图片重定向地址无效")
                     continue
-                return await _read_image(response, url)
+                return await _read_image(response, url, min(max_bytes, MAX_IMAGE_BYTES))
         raise ValueError("图片重定向次数过多")
     finally:
         if owns_client:
             await client.aclose()
 
 
-async def _read_image(response, url):
+async def _read_image(response, url, max_bytes):
     response.raise_for_status()
     if response.headers.get("content-encoding", "identity").lower().strip() not in {"", "identity"}:
         raise ValueError("图片不支持 HTTP 压缩传输")
@@ -398,12 +422,14 @@ async def _read_image(response, url):
     if content_type and content_type not in _IMAGE_EXTENSIONS:
         raise ValueError(f"远程地址未返回图片（Content-Type: {content_type}）")
     length = response.headers.get("content-length", "")
-    if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
-        raise ValueError("图片超过 10 MiB 上传上限")
-    chunks = bytearray()
-    async for chunk in response.aiter_bytes():
-        if len(chunks) + len(chunk) > MAX_IMAGE_BYTES:
-            raise ValueError("图片超过 10 MiB 上传上限")
-        chunks.extend(chunk)
+    limit = "10 MiB" if max_bytes == MAX_IMAGE_BYTES else f"{max_bytes} 字节"
+    if length.isdigit() and int(length) > max_bytes:
+        raise ValueError(f"图片超过 {limit} 上限")
     suffix = _IMAGE_EXTENSIONS.get(content_type) or PurePosixPath(urlparse(url).path).suffix or ".jpg"
-    return bytes(chunks), f"rss-image{suffix}"
+    # CPython 可复用 BytesIO 的内部存储，避免拼完原图再从 bytearray 复制一遍。
+    with BytesIO() as chunks:
+        async for chunk in response.aiter_bytes():
+            if chunks.tell() + len(chunk) > max_bytes:
+                raise ValueError(f"图片超过 {limit} 上限")
+            chunks.write(chunk)
+        return chunks.getvalue(), f"rss-image{suffix}"

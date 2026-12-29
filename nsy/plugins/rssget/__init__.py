@@ -4,7 +4,6 @@ from functools import wraps
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import httpx
 from apscheduler.triggers.cron import CronTrigger
 from nonebot import get_bot, get_driver, on_command, on_type, require
 from nonebot.adapters.qq import (C2CMessageCreateEvent, Event,
@@ -12,6 +11,7 @@ from nonebot.adapters.qq import (C2CMessageCreateEvent, Event,
                                  GroupMessageCreateEvent, Message,
                                  MessageSegment)
 from nonebot.log import logger
+from nonebot.matcher import current_bot
 from nonebot.message import event_preprocessor
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
@@ -30,19 +30,19 @@ from .availability import FeedUnavailable, SourceHealthManager, is_twitter_accou
 from .state_machines import (SourceObservation, SourceOutcome, SourceRound, SourceRoundStatus,
                              finish_source_round, source_round_transition)
 from .following_import import fetch_and_match
+from .avatars import feed_avatar
+from .card_delivery import delivery_rejection, send_body
 from .functions import config, rss_get, fetch_feed, _parse_group_config, _delivery_lock
-from .format_json import Format
 from .get_id import get_id
 from .models import BotGroup, Detail, Groupconfig, Plantform, RSSFeedCache, Subscribe
 from .group_registry import BotGroupManager
 from .models_method import (ContentManager, DetailManager, GroupconfigManager,
                             PlantformManager, SubscribeManager, UserManager)
 from .platforms import PLATFORM_USAGES, execute_platform_command
-from .translation import Ali, BaiDu, DeepSeek, Ollama
-from .update_text import cache_feed, get_text, retry_pending_entries, update_text
+from .update_text import cache_feed, load_article, retry_pending_entries, translated_content
 from .image_sync import register_image_sync_api
-from nsy import qq_utils
-from nsy.qq_utils import (article_messages, command_keyboard, download_image,
+from nsy import qq_utils, rss_card
+from nsy.qq_utils import (command_keyboard, download_image,
                           error, file_image, group_openid, info, is_c2c_event,
                           is_group_event, markdown, quoted_card,
                           send_group_message, success, user_openid, warning)
@@ -54,11 +54,6 @@ __plugin_meta__ = PluginMetadata(
     type="QQbot",
     homepage="https://github.com/AhsokaTano26/nsybot",
 )
-
-B = DeepSeek()  # 初始化DeepSeek翻译类
-# B = Ali()     # 初始化阿里翻译类
-# B = BaiDu()  # 初始化百度翻译类
-# B = Ollama() # 初始化Ollama翻译类
 
 R = rss_get(hub_sessions=lambda: get_session())
 logger.add("data/log/info_log.txt", level="INFO",rotation="5 MB", retention="10 days")
@@ -351,48 +346,58 @@ def is_current_time_in_period(start_time_str, end_time_str, now=None):
         # 当前时间在开始时间和结束时间之间
         return start_time <= now <= end_time
 
-async def extract_content(entry,if_need_trans) -> dict:
-    """命令查询与定时推送共用字段兼容和翻译降级逻辑。"""
-    return await Format().extract_content(entry, if_need_trans, translator=B)
 
-
-async def _send_rss_reply(group_id: str, message):
-    """保留命令的被动回复上下文，同时遵守共用的机器人/群发送间隔。"""
-    bot = get_bot()
-    async with qq_utils.active_message_limiter.turn(str(getattr(bot, "self_id", id(bot))), group_id):
-        return await rss_cmd.send(message)
+# 普通群每个 msg_id 最多被动回复 5 条。序号在适配器上传图片前已递增。
+_RSS_REPLY_LIMIT = 5
 
 
 async def _send_rss_article(group_id: str, content: dict, translation: str | None):
-    """手动查询与自动推送共用文章锁，正文分页和原图不会相互插入。"""
+    """同一条查询共用回复计数、机器人、群锁和限速，包括回退文字和附件提示。"""
+    bot = current_bot.get(None) or get_bot()
+    replies = 0
+
+    async def send(message):
+        nonlocal replies
+        if replies >= _RSS_REPLY_LIMIT:
+            return await send_group_message(bot, group_id, message)
+        async with qq_utils.active_message_limiter.turn(str(bot.self_id), group_id):
+            replies += 1
+            return await rss_cmd.send(message)
+
     async with _delivery_lock(f"rss-group:{group_id}"):
-        for message in article_messages(content, translation, config.model_name if translation else None):
-            await _send_rss_reply(group_id, message)
+        try:
+            if not await send_body(content, translation, content.get("article_mode", rss_card.TRANSLATED),
+                                   send, config.model_name):
+                return
+        except Exception as exc:
+            if delivery_rejection(exc):
+                raise
+            logger.error(f"RSS 查询正文未发完：{type(exc).__name__}")
+            await send(error("这篇文章暂时无法完整发送，请稍后重试。", "🐦 RSS 查询"))
+            return
         for url in dict.fromkeys(content.get("images") or []):
-            await send_qq_image(url, group_id)
+            await _send_rss_photo(url, send)
 
 
-async def send_qq_image(img_url: str, group_id: str):
-    """在命令回复中发送 QQ 官方富媒体图片。"""
+async def _send_rss_photo(img_url: str, send):
+    """单张原图失败时继续处理后续图片，不把下载地址或接口异常发到群里。"""
     try:
         async with qq_utils.image_transfer_slot():
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-                data, file_name = await download_image(img_url, client)
+            data, file_name = await download_image(img_url)
             try:
-                await _send_rss_reply(group_id, file_image(data, file_name))
+                await send(file_image(data, file_name))
             finally:
                 del data
-
-    except httpx.HTTPError as e:
-        logger.opt(exception=False).error(f"图片下载失败: {str(e)}")
-        await _send_rss_reply(group_id, error(f"图片下载失败：{e}", "🖼️ 图片发送失败"))
-    except httpx.TimeoutException as e:
-        logger.opt(exception=False).error(f"连接超时|图片下载失败: {str(e)}")
-        await _send_rss_reply(group_id, error(f"连接超时：{e}", "🖼️ 图片发送失败"))
-    except Exception as e:
-        logger.opt(exception=False).error(f"意外错误|图片发送失败: {str(e)}")
-        await _send_rss_reply(group_id, error(f"意外错误：{e}", "🖼️ 图片发送失败"))
-
+    except Exception as exc:
+        if delivery_rejection(exc):
+            raise
+        logger.warning(f"RSS 查询配图发送失败：{type(exc).__name__}")
+        try:
+            await send(error("这张配图暂时无法发送。", "🖼️ 图片发送失败"))
+        except Exception as warning_error:
+            if delivery_rejection(warning_error):
+                raise
+            logger.warning(f"RSS 查询配图提示发送失败：{type(warning_error).__name__}")
 
 
 rss_cmd = on_command("rss", priority=10, block=True, rule=group_rule)
@@ -434,7 +439,9 @@ async def handle_rss_cmd(event: GroupMessageCreateEvent,args: Message = CommandA
             user = await UserManager.get_Sign_by_student_id(db_session, userid)
             platform = await PlantformManager.get_Sign_by_student_id(db_session, user.Plantform)
             username, route, platform_name = user.User_Name, platform.url, platform.name
-            if_need_trans = int(platform.need_trans)
+            group_id = group_openid(event)
+            settings = _parse_group_config(await GroupconfigManager.get_Sign_by_group_id(db_session, group_id))
+            if_need_trans = int(platform.need_trans) if settings["if_need_translate"] else 0
         try:
             data = await R._fetch_user_feed(userid, route, platform_name)
         except FeedUnavailable:
@@ -444,19 +451,25 @@ async def handle_rss_cmd(event: GroupMessageCreateEvent,args: Message = CommandA
         if num < 0 or num >= len(data.entries):
             await rss_cmd.finish(error(f"可用序号为 `0-{len(data.entries) - 1}`。", "🐦 RSS 查询"))
         latest = data.entries[num]
-        trueid = await get_id(latest)
+        avatar_observed_at = utc_now()
         try:
+            trueid = await get_id(latest)
             await cache_feed(data.entries, username)
-            content = await get_text(trueid)
-            if not content or (if_need_trans and not content.get("trans_text")):
-                content = await extract_content(latest, if_need_trans)
-                content.update(username=username, id=trueid)
-                await update_text(content)
-            content["username"] = username
-            translation = (content.get("trans_text") or "（暂无翻译）") if if_need_trans == 1 else None
-            await _send_rss_article(group_openid(event), content, translation)
-        except Exception as e:
-            logger.opt(exception=False).error(f"数据库操作错误: {e}")
+            content = await load_article(latest, trueid, username)
+            if if_need_trans:
+                content = await translated_content(content)
+            content.update(account=userid, platform=platform_name,
+                           avatar_url=feed_avatar(data), avatar_observed_at=avatar_observed_at,
+                           article_mode=settings["article_mode"])
+            translation = content.get("trans_text") if if_need_trans else None
+        except Exception as exc:
+            logger.error(f"RSS 查询准备失败：{type(exc).__name__}")
+            await rss_cmd.finish(error("这篇文章暂时无法完整发送，请稍后重试。", "🐦 RSS 查询"))
+        try:
+            await _send_rss_article(group_id, content, translation)
+        except Exception as exc:
+            # 已消耗的被动回复次数不能重置，尤其不能在续发被拒后再调用 finish 发消息。
+            logger.warning(f"群 {group_id} RSS 查询停止发送：{delivery_rejection(exc) or type(exc).__name__}")
 
 
 rss_sub = on_command("rss_sub", aliases={"订阅"}, priority=10, rule=group_rule)
@@ -1168,7 +1181,9 @@ def _group_settings_text(group_id: str, group_settings=None) -> str:
         f"转发：{status(settings['if_need_trans'])} · "
         f"自转发：{status(settings['if_need_self_trans'])} · "
         f"翻译：{status(settings['if_need_translate'])}\n"
+        f"正文：**{settings['article_mode']}**（自动推送和 rss 查询）\n"
         f"推送数量：**{amount}**（每个账号、每轮）\n\n"
+        "`群组配置 正文 仅译文`，也可选「仅原文」「原文加译文」。\n"
         "`群组配置 推送数量 1`\n"
         "`群组配置 转发 开` · `群组配置 自转发 关` · `群组配置 翻译 开`\n"
         "数量可设 1–5，0 为全部；窗口外的旧文章静默登记。"
@@ -1187,7 +1202,12 @@ async def group_config_(event: GroupMessageCreateEvent, args: Message = CommandA
         "翻译": "if_need_translate",
     }
     changes = {}
-    if len(parts) == 2 and parts[0] in fields:
+    if len(parts) == 2 and parts[0] == "正文":
+        mode = {"双语": rss_card.BOTH, "原文+译文": rss_card.BOTH}.get(parts[1], parts[1])
+        if mode not in (rss_card.ORIGINAL, rss_card.TRANSLATED, rss_card.BOTH):
+            await group_config.finish(error("正文请选择「仅原文」「仅译文」或「原文加译文」。", "⚙️ 群组配置"))
+        changes.update(if_need_translate=mode != rss_card.ORIGINAL, include_original=mode == rss_card.BOTH)
+    elif len(parts) == 2 and parts[0] in fields:
         field = fields[parts[0]]
         if field == "push_limit":
             value = _parse_int(parts[1])
@@ -1206,6 +1226,7 @@ async def group_config_(event: GroupMessageCreateEvent, args: Message = CommandA
                 "`群组配置 推送数量 1`\n"
                 "`群组配置 转发 开`\n"
                 "`群组配置 自转发 关`\n"
+                "`群组配置 正文 仅译文`（仅原文 / 仅译文 / 原文加译文）\n"
                 "`群组配置 翻译 开`",
                 "⚙️ 群组配置用法",
             ))
@@ -1231,7 +1252,7 @@ async def group_config_(event: GroupMessageCreateEvent, args: Message = CommandA
                 await session.refresh(current)
             text = _group_settings_text(group_id, current)
             if changes:
-                text += "\n\n修改将在下一轮刷新时生效。"
+                text += "\n\n下次查询或推送时生效。"
         await group_config.finish(info(text, "⚙️ 群组配置已更新" if changes else "⚙️ 当前群组配置"))
     except SQLAlchemyError as exc:
         logger.opt(exception=False).error(f"群组配置读写失败：{exc}")
@@ -1257,14 +1278,15 @@ async def handle_help(event: GroupMessageCreateEvent):
             [
                 ("RSS·填ID", "rss <用户ID> [序号]", False),
                 ("文章·填ID", "文章列表 <用户ID>", False),
+                ("👥 用户列表", "用户列表", True),
             ],
-            [("👥 用户列表", "用户列表", True), ("ℹ️ 群信息", "群信息", True)],
             [
                 ("订阅面板", "订阅", True),
                 ("退订面板", "取消订阅", True),
+                ("📋 本群订阅", "查询 群组", True),
             ],
             [
-                ("📋 本群订阅", "查询 群组", True),
+                ("ℹ️ 群信息", "群信息", True),
                 ("⚙️ 查看配置", "查看配置", True),
                 ("⚙️ 群组配置", "群组配置", True),
             ],
@@ -1273,6 +1295,8 @@ async def handle_help(event: GroupMessageCreateEvent):
                 ("转发·填参", "群组配置 转发 <开/关>", False),
                 ("翻译·填参", "群组配置 翻译 <开/关>", False),
             ],
+            [(mode, f"群组配置 正文 {mode}", True)
+             for mode in (rss_card.ORIGINAL, rss_card.TRANSLATED, rss_card.BOTH)],
         ]
     )
     await help.send(markdown(

@@ -8,10 +8,12 @@ import feedparser
 from nonebot.log import logger
 from nonebot import get_plugin_config
 from nonebot_plugin_orm import get_session
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm.exc import StaleDataError
 
+from nsy.rss_card import has_translation
+from .format_json import Format
 from .models import Content, ImageSync, RSSIngestQueue
 from .models_method import ContentManager
 from .ingest_queue import IngestQueueManager
@@ -49,8 +51,10 @@ async def write_content(dic, *, pending_version=None):
                 if existing is None:
                     session.add(Content(id=dic["id"], **values))
                 else:
+                    # 仅修复图片等字段时沿用译文，原文改变后不能再展示旧译文。
+                    keep_translation = existing.text == values["text"] and values["trans_text"] is None
                     for key, value in values.items():
-                        if key == "trans_text" and value is None and existing.trans_text:
+                        if key == "trans_text" and keep_translation:
                             continue
                         setattr(existing, key, value)
                 # 先写 Content，再登记索引；两者原子提交，翻译更新不会产生新序号。
@@ -103,6 +107,39 @@ async def get_text(id) -> dict[str, str]:
             dic["images"] = images
             logger.info(f"成功获取对于 {username} 的 {id} 推文")
             return dic
+
+
+async def load_article(entry, article_id, username):
+    """手动查询和推送共用同一份原文，坏缓存从当前 RSS 窗口恢复。"""
+    try:
+        content = await get_text(article_id)
+    except (ValueError, SyntaxError, TypeError, AttributeError, SQLAlchemyError) as exc:
+        logger.warning(f"文章缓存不可用，将从 RSS 重建：{type(exc).__name__}")
+        content = None
+    if not content:
+        content = await Format().extract_content(entry, 0)
+        content.update(username=username, id=article_id)
+        await update_text(content)
+    content["username"] = username
+    return content
+
+
+async def translated_content(content):
+    """翻译期间释放数据库连接。慢请求只能补写原版本的译文，不能回滚全文和图片。"""
+    if not content.get("text") or has_translation(content.get("trans_text")):
+        return content
+    translated = await Format.translate_text(content["text"])
+    if not translated:
+        return content
+    try:
+        async with get_session() as session, session.begin():
+            await session.execute(update(Content).where(
+                Content.id == content["id"], Content.text == content["text"],
+                Content.trans_text == content.get("trans_text"),
+            ).values(trans_text=translated))
+    except SQLAlchemyError as exc:
+        logger.warning(f"译文缓存暂不可用，仍发送本次译文：{type(exc).__name__}")
+    return dict(content, trans_text=translated)
 
 
 async def cache_entries(entries_info, username: str) -> None:
@@ -161,8 +198,6 @@ async def retry_pending_entries(limit=100):
 
 
 async def _retry_pending_entries(*, limit, ids=None):
-    from .format_json import Format
-
     async with get_session() as session:
         pending = await IngestQueueManager.due(session, limit, ids,
             max_bytes=config.rss_ingest_retry_max_bytes, max_entry_bytes=config.rss_entry_max_bytes)
