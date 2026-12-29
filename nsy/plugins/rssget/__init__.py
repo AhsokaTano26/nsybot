@@ -366,8 +366,10 @@ async def _send_rss_article(group_id: str, content: dict, translation: str | Non
 
     async with _delivery_lock(f"rss-group:{group_id}"):
         try:
-            if not await send_body(content, translation, content.get("article_mode", rss_card.TRANSLATED),
-                                   send, config.model_name):
+            if not await send_body(
+                content, translation, content.get("article_mode", rss_card.TRANSLATED), send, config.model_name,
+                show_original_link=content.get("show_original_link", False),
+            ):
                 return
         except Exception as exc:
             if delivery_rejection(exc):
@@ -460,7 +462,7 @@ async def handle_rss_cmd(event: GroupMessageCreateEvent,args: Message = CommandA
                 content = await translated_content(content)
             content.update(account=userid, platform=platform_name,
                            avatar_url=feed_avatar(data), avatar_observed_at=avatar_observed_at,
-                           article_mode=settings["article_mode"])
+                           article_mode=settings["article_mode"], show_original_link=settings["show_original_link"])
             translation = content.get("trans_text") if if_need_trans else None
         except Exception as exc:
             logger.error(f"RSS 查询准备失败：{type(exc).__name__}")
@@ -1182,8 +1184,10 @@ def _group_settings_text(group_id: str, group_settings=None) -> str:
         f"自转发：{status(settings['if_need_self_trans'])} · "
         f"翻译：{status(settings['if_need_translate'])}\n"
         f"正文：**{settings['article_mode']}**（自动推送和 rss 查询）\n"
+        f"查看原文：{status(settings['show_original_link'])}（默认关）\n"
         f"推送数量：**{amount}**（每个账号、每轮）\n\n"
         "`群组配置 正文 仅译文`，也可选「仅原文」「原文加译文」。\n"
+        "`群组配置 查看原文 开` · `群组配置 查看原文 关`\n"
         "`群组配置 推送数量 1`\n"
         "`群组配置 转发 开` · `群组配置 自转发 关` · `群组配置 翻译 开`\n"
         "数量可设 1–5，0 为全部；窗口外的旧文章静默登记。"
@@ -1199,7 +1203,7 @@ async def group_config_(event: GroupMessageCreateEvent, args: Message = CommandA
     fields = {
         "推送数量": "push_limit", "转发": "if_need_trans",
         "自转发": "if_need_self_trans", "自我转发": "if_need_self_trans",
-        "翻译": "if_need_translate",
+        "翻译": "if_need_translate", "查看原文": "show_original_link",
     }
     changes = {}
     if len(parts) == 2 and parts[0] == "正文":
@@ -1227,6 +1231,7 @@ async def group_config_(event: GroupMessageCreateEvent, args: Message = CommandA
                 "`群组配置 转发 开`\n"
                 "`群组配置 自转发 关`\n"
                 "`群组配置 正文 仅译文`（仅原文 / 仅译文 / 原文加译文）\n"
+                "`群组配置 查看原文 开`（默认关）\n"
                 "`群组配置 翻译 开`",
                 "⚙️ 群组配置用法",
             ))
@@ -1294,6 +1299,7 @@ async def handle_help(event: GroupMessageCreateEvent):
                 ("推送数量·填参", "群组配置 推送数量 <0-5>", False),
                 ("转发·填参", "群组配置 转发 <开/关>", False),
                 ("翻译·填参", "群组配置 翻译 <开/关>", False),
+                ("查看原文·填参", "群组配置 查看原文 <开/关>", False),
             ],
             [(mode, f"群组配置 正文 {mode}", True)
              for mode in (rss_card.ORIGINAL, rss_card.TRANSLATED, rss_card.BOTH)],

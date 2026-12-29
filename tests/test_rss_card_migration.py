@@ -9,6 +9,30 @@ from sqlalchemy import create_engine, inspect, text
 
 
 class RSSCardMigrationTests(unittest.TestCase):
+    def test_original_link_defaults_off_on_upgrade_and_for_new_groups(self):
+        path = Path(__file__).resolve().parents[1] / "nsy/plugins/rssget/migrations/ab37209e84cf_optional_original_link.py"
+        spec = importlib.util.spec_from_file_location("rss_original_link_migration", path)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+        self.assertEqual(migration.down_revision, "f61c5ea109be")
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            db.execute(text("CREATE TABLE Group_config (group_id TEXT PRIMARY KEY, include_original BOOLEAN NOT NULL)"))
+            db.execute(text("INSERT INTO Group_config VALUES ('a', 1), ('b', 0)"))
+            migration.upgrade("other-bind")
+            self.assertEqual(len(inspect(db).get_columns("Group_config")), 2)
+            migration.upgrade()
+            db.execute(text("INSERT INTO Group_config (group_id, include_original) VALUES ('c', 1)"))
+            self.assertEqual(db.execute(text("SELECT * FROM Group_config ORDER BY group_id")).all(),
+                             [("a", 1, 0), ("b", 0, 0), ("c", 1, 0)])
+            db.execute(text("UPDATE Group_config SET show_original_link=1 WHERE group_id='a'"))
+            migration.downgrade("other-bind")
+            self.assertEqual(db.scalar(text("SELECT show_original_link FROM Group_config WHERE group_id='a'")), 1)
+            migration.downgrade()
+            self.assertEqual(db.execute(text("SELECT * FROM Group_config ORDER BY group_id")).all(),
+                             [("a", 1), ("b", 0), ("c", 1)])
+
     def test_existing_group_modes_and_feed_survive_round_trip(self):
         path = Path(__file__).resolve().parents[1] / "nsy/plugins/rssget/migrations/c7d6a584bf12_rss_cards.py"
         spec = importlib.util.spec_from_file_location("rss_cards_migration", path)

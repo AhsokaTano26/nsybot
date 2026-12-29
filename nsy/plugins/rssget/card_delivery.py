@@ -20,9 +20,11 @@ def delivery_rejection(exc: Exception) -> str | None:
     return None
 
 
-async def send_body(content, translation, mode, send, source=None) -> bool:
+async def send_body(content, translation, mode, send, source=None, *, show_original_link: bool = False) -> bool:
     """群锁由调用方持有。正文失败抛错，发完后返回是否允许继续发送配图。"""
     body = rss_card.select_body(content.get("text"), translation, mode)
+    # 多个群共享同一篇文章，只在投递时选择是否附带入口。
+    original_url = content.get("link") if show_original_link else None
     pages, avatar, sent = None, None, 0
     try:
         while pages is None or sent < len(pages):
@@ -44,15 +46,15 @@ async def send_body(content, translation, mode, send, source=None) -> bool:
             raise
         logger.warning(f"RSS 第 {sent + 1} 张正文卡片未送达，剩余内容改发文字：{type(exc).__name__}")
         remaining = rss_card.remaining_body(pages, sent) if pages else body
-        # 文字首屏已带可点击的链接，不能再补一遍，也不重复已发送的正文页。
+        # 文字回退只在开启时给首屏加链接，不重复发送已送达的正文页。
         for message in qq_utils.article_messages(
-            dict(content, text=remaining.original), remaining.translation, source,
+            dict(content, text=remaining.original, link=original_url), remaining.translation, source,
             translated_only=not remaining.original,
         ):
             await send(message)
         return True
 
-    link = qq_utils.article_link(content.get("link"))
+    link = qq_utils.article_link(original_url)
     if link:
         for attempt in range(2):
             try:

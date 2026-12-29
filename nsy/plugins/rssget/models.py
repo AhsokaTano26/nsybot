@@ -133,6 +133,8 @@ class Groupconfig(Model):
     if_need_translate = Column(BOOLEAN, nullable=False)
     # 翻译关闭时只发原文，开启时由此列区分仅译文和双语。
     include_original = Column(BOOLEAN, nullable=False, default=False, server_default="0")
+    # 自动推送和手动查询共用的「查看原文」入口，独立于正文语言。
+    show_original_link = Column(BOOLEAN, nullable=False, default=False, server_default="0")
     # 图片数量提示已停用；保留旧列以兼容已有数据库。
     if_need_photo_num_mention = Column(BOOLEAN, nullable=False)
     # 旧版 OneBot 合并转发的遗留列；为兼容现有数据库保留，不再参与配置或发送逻辑。

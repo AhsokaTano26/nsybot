@@ -75,6 +75,7 @@ _DEFAULT_GROUP_CONFIG = {
     "if_need_self_trans": False,
     "if_need_translate": True,
     "article_mode": rss_card.TRANSLATED,
+    "show_original_link": False,
     "push_limit": 1,
 }
 
@@ -90,6 +91,7 @@ def _parse_group_config(group_config) -> dict:
             "if_need_self_trans": group_config.if_need_self_trans,
             "if_need_translate": group_config.if_need_translate,
             "article_mode": mode,
+            "show_original_link": bool(getattr(group_config, "show_original_link", False)),
             "push_limit": 1 if group_config.push_limit is None else group_config.push_limit,
         }
     return _DEFAULT_GROUP_CONFIG
@@ -327,6 +329,7 @@ class rss_get():
                     content=content,
                     translation=translation,
                     mode=gc["article_mode"],
+                    show_original_link=gc["show_original_link"],
                 )
             return True
         return False
@@ -334,13 +337,15 @@ class rss_get():
     @staticmethod
     async def handle_markdown_send(
         group_id: str, content: dict, translation: str | None = None,
-        *, mode: str = rss_card.TRANSLATED,
+        *, mode: str = rss_card.TRANSLATED, show_original_link: bool = False,
     ):
         """正文发送失败由调用方重试；附件失败降级为带警告的正文成功。"""
         bot = get_bot()
         try:
-            if not await send_body(content, translation, mode,
-                                   lambda message: send_group_message(bot, group_id, message), config.model_name):
+            if not await send_body(
+                content, translation, mode, lambda message: send_group_message(bot, group_id, message),
+                config.model_name, show_original_link=show_original_link,
+            ):
                 return
         except Exception as exc:
             logger.error(f"发送群 {group_id} RSS 正文失败：{type(exc).__name__}")

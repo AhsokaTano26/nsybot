@@ -170,22 +170,22 @@ class RSSDeliveryTests(RSSDeliveryCase):
         self.layout = self.enterContext(patch.object(rss_card, "layout_body", wraps=rss_card.layout_body))
 
     def article_groups(self, photos=0):
-        """短文按群逐篇核对，卡片和链接必须配对，不能将配图误计为正文。"""
+        """默认不发原文链接，逐篇核对一张正文卡片或回退文字及其配图。"""
         by_group = {}
         for group, message in self.bot.sent:
             by_group.setdefault(group, []).append(message)
         result = []
-        expected = ["file_image"] * self.cards + ["markdown"] + ["file_image"] * photos
+        expected = ["file_image" if self.cards else "markdown"] + ["file_image"] * photos
         for group, messages in by_group.items():
             for start in range(0, len(messages), len(expected)):
                 article = messages[start:start + len(expected)]
                 self.assertEqual([m.type for m in article], expected)
                 if self.cards:
                     self.assertTrue(article[0].data["content"].startswith(b"\x89PNG\r\n\x1a\n"))
-                    self.assertTrue(article[1].data["markdown"].content.startswith("[查看原文]("))
                 else:
                     self.assertIn("> ", article[0].data["markdown"].content)
-                for photo in article[1 + self.cards:]:
+                    self.assertNotIn("查看原文", article[0].data["markdown"].content)
+                for photo in article[1:]:
                     self.assertEqual(photo.data["content"], b"image")
                 result.append(group)
         return result
@@ -644,6 +644,7 @@ class RSSDeliveryTests(RSSDeliveryCase):
 
     async def test_other_sources_baseline_does_not_suppress_failed_article_retry(self):
         await self.seed(push_limit=3)
+        await self.configure_group("查看原文 开")
         self.bot.failed_groups.add("group-a")
         await self.run_scheduled()
         async with self.sessions.begin() as session:
@@ -800,6 +801,7 @@ class RSSDeliveryTests(RSSDeliveryCase):
 
     async def test_partial_page_failure_keeps_the_gap_before_the_next_article(self):
         await self.seed()
+        await self.configure_group("查看原文 开")
         self.feed.entries[0]["summary"] = "第一页正文 " * 1400
         self.feed.entries.append(feedparser.parse(RSS_FEED.replace("post-1", "post-2")).entries[0])
         send = self.bot.send_to_group
@@ -827,6 +829,7 @@ class RSSDeliveryTests(RSSDeliveryCase):
         from nsy import qq_utils
 
         await self.seed()
+        await self.configure_group("查看原文 开")
         self.feed.entries[0]["summary"] = ("完整正文 " * 1400) + '<img src="https://example.com/original.jpg">'
         event = GroupMessageCreateEvent.model_validate({
             "id": "message", "timestamp": "2026-10-25T12:00:00+00:00",
@@ -1359,6 +1362,7 @@ class RSSDeliveryTests(RSSDeliveryCase):
 
     async def test_qq_send_does_not_hold_a_database_connection(self):
         await self.seed()
+        await self.configure_group("查看原文 开")
         connections = []
 
         async def observe():

@@ -24,7 +24,7 @@ docker compose logs -f nonebot
 
 生产 Compose 固定每 20 分钟采集，使用单个 Gunicorn worker，整个容器内存上限为 **300,000,000 字节（300 MB）**，且禁止额外 swap。Gunicorn 配置也固定为一个 worker，避免多进程重复执行定时任务。资源边界、状态机和容器验证方法见 [性能与资源预算](performance.md)。
 
-[RSS 正文卡片](rss.md#正文与图片投递)的迁移 `c7d6a584bf12` 新增 `Group_config.include_original` 和 `rss_feed_cache.avatar_url`。后续迁移 `f61c5ea109be` 创建头像缓存表 `rss_avatar_cache`，与现有 SQLite 数据一起持久化。已关闭翻译的群保留仅原文，其他群默认仅译文。Docker 镜像已包含中日文字体、彩色表情字体和组合字符排版库，升级时需要使用新镜像。
+[RSS 正文卡片](rss.md#正文与图片投递)的迁移 `c7d6a584bf12` 新增 `Group_config.include_original` 和 `rss_feed_cache.avatar_url`。后续迁移 `f61c5ea109be` 创建头像缓存表 `rss_avatar_cache`，与现有 SQLite 数据一起持久化。已关闭翻译的群保留仅原文，其他群默认仅译文。迁移 `ab37209e84cf` 新增 `Group_config.show_original_link`，新群和已有群默认关闭「查看原文」。可在群内发送 `群组配置 查看原文 开` 恢复链接。Docker 镜像已包含中日文字体、彩色表情字体和组合字符排版库，升级时需要使用新镜像。
 
 `rss_twitter_hub` 和 `rss_twitter_hub_notice` 分别保存各实例的停用、失败与冷却状态和 QQ 运维群待发报告。已有的账号窗口、文章、图片游标、群推送记录、入库补偿队列和 Kuma 上报记录均保留。单实例故障和整体采集状态分开报告，详见 [RSS 说明](rss.md#twitter-限流与上下线通知)。
 

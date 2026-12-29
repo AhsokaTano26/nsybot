@@ -44,6 +44,7 @@ class HelpKeyboardTests(unittest.IsolatedAsyncioTestCase):
             "rss <用户ID> [序号]", "文章列表 <用户ID>", "用户列表", "群信息",
             "订阅", "取消订阅", "查询 群组", "查看配置", "群组配置",
             "群组配置 推送数量 <0-5>", "群组配置 转发 <开/关>", "群组配置 翻译 <开/关>",
+            "群组配置 查看原文 <开/关>",
             "群组配置 正文 仅原文", "群组配置 正文 仅译文", "群组配置 正文 原文加译文",
         }
         admin_commands = {
@@ -76,6 +77,7 @@ class HelpKeyboardTests(unittest.IsolatedAsyncioTestCase):
 
                 help_text = next(part.data["markdown"].content for part in replies[0] if part.type == "markdown")
                 self.assertIn("默认仅译文", help_text)
+                self.assertIn("「查看原文」默认关闭", help_text)
                 self.assertIn("第 6 条起在本群主动续发", help_text)
                 commands = set()
                 for message in replies:

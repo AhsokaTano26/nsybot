@@ -20,15 +20,16 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         async with self.sessions.begin() as session:
             (await session.get(self.models.Plantform, "test")).need_trans = "1"
 
-    def assert_article(self, messages, images=(), pages=1):
+    def assert_article(self, messages, images=(), pages=1, *, link=False):
         self.assertEqual([m.type for m in messages],
-                         ["file_image"] * pages + ["markdown"] + ["file_image"] * len(images))
+                         ["file_image"] * pages + (["markdown"] if link else []) + ["file_image"] * len(images))
         for page in messages[:pages]:
             with Image.open(BytesIO(page.data["content"])) as image:
                 self.assertEqual(image.format, "PNG")
                 self.assertLessEqual(image.height, card.MAX_HEIGHT)
-        self.assertEqual(messages[pages].data["markdown"].content, "[查看原文](https://example.com/post-1)")
-        self.assertEqual([m.data["content"] for m in messages[pages + 1:]], list(images))
+        if link:
+            self.assertEqual(messages[pages].data["markdown"].content, "[查看原文](https://example.com/post-1)")
+        self.assertEqual([m.data["content"] for m in messages[pages + int(link):]], list(images))
 
     def require_fonts(self):
         try:
@@ -58,9 +59,49 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
             await self.rss.handle_rss_cmd(event, Message("account"))
         return replies
 
+    async def test_original_link_defaults_off_and_toggles_for_cached_queries_in_one_group(self):
+        self.require_fonts()
+        await self.seed(("group-a", "group-b"), push_limit=None)
+        self.feed.entries[0]["summary"] += "".join(
+            f'<img src="https://example.com/{n}.jpg">' for n in range(4)
+        )
+        self.assertIn("查看原文：关", await self.configure_group(""))
+        self.assert_article(await self.manual_rss(), [b"manual_photo"] * 4)
+        self.assertFalse(self.bot.sent, "一页正文和四张配图应全部在被动回复额度内")
+        self.assertIn("查看原文：开", await self.configure_group("查看原文 开"))
+        self.assertIn("查看原文：开", await self.configure_group("正文 仅原文"))
+        self.assertIn("开关请填写", await self.configure_group("查看原文 随便"))
+        self.assert_article(await self.manual_rss("group-b"), [b"manual_photo"] * 4)
+        self.assertFalse(self.bot.sent)
+        self.assert_article(await self.manual_rss(), [b"manual_photo"] * 3, link=True)
+        self.assertEqual([(g, m.data["content"]) for g, m in self.bot.sent], [("group-a", b"manual_photo")])
+        self.bot.sent.clear()
+        self.assertIn("查看原文：关", await self.configure_group("查看原文 关"))
+        self.assertIn("正文：**仅原文**", await self.configure_group(""))
+        self.assert_article(await self.manual_rss(), [b"manual_photo"] * 4)
+        self.assertFalse(self.bot.sent)
+
+    async def test_original_link_is_opt_in_for_both_text_fallback_paths(self):
+        await self.seed(("group-a", "group-b"))
+        await self.configure_group("查看原文 开", "group-b")
+        with patch.object(card, "layout_body", side_effect=card.CardUnavailable("missing font")):
+            await self.run_scheduled()
+            for group, link in (("group-a", False), ("group-b", True)):
+                automatic = [m for g, m in self.bot.sent if g == group]
+                for messages in (automatic, await self.manual_rss(group)):
+                    self.assertEqual([m.type for m in messages], ["markdown"])
+                    text = messages[0].data["markdown"].content
+                    self.assertIn("第一篇正文", text)
+                    self.assertEqual("查看原文" in text, link)
+                    self.assertEqual("https://example.com/post-1" in text, link)
+            await self.configure_group("查看原文 开", "group-a")
+            await self.run_scheduled()
+            self.assertEqual(len(self.bot.sent), 2, "变更链接偏好不重发已经送达的文章")
+
     async def test_four_images_switch_to_active_on_sixth_send_using_same_qq_bot(self):
         self.require_fonts()
         await self.seed()
+        await self.configure_group("查看原文 开")
         self.feed.entries[0]["summary"] += "".join(
             f'<img src="https://example.com/{n}.jpg">' for n in (1, 1, 2, 3, 4)
         )
@@ -82,7 +123,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
                     self.rss, "download_image", AsyncMock(side_effect=[(p, "photo.jpg") for p in photos]),
                 ):
                     await self.rss.handle_rss_cmd(event, Message("account"))
-                self.assert_article([call["message"] for call in calls], photos)
+                self.assert_article([call["message"] for call in calls], photos, link=True)
                 self.assertEqual([call["group_openid"] for call in calls], ["group-a"] * 6)
                 self.assertEqual([call.get("msg_id") for call in calls], [event.id] * 5 + [None])
                 self.assertEqual([call.get("msg_seq") for call in calls], [1, 2, 3, 4, 5, None])
@@ -117,7 +158,9 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         with patch.object(self.rss.rss_cmd, "send", reply), patch.object(
             card, "layout_body", side_effect=card.CardUnavailable("missing font"),
         ):
-            await self.rss._send_rss_article("group-a", {"text": text, "link": "https://example.org"}, translation)
+            await self.rss._send_rss_article(
+                "group-a", {"text": text, "link": "https://example.org", "show_original_link": True}, translation,
+            )
         self.assertEqual(len(replies), 5)
         self.assertGreater(len(self.bot.sent), 0)
         self.assertTrue(all(group == "group-a" for group, _ in self.bot.sent))
@@ -130,6 +173,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
     async def test_blocked_scheduled_link_or_photo_does_not_replay_the_body(self):
         self.require_fonts()
         await self.seed()
+        await self.configure_group("查看原文 开")
         self.feed.entries[0]["summary"] += "".join(
             f'<img src="https://example.com/{n}.jpg">' for n in (1, 2)
         )
@@ -156,7 +200,8 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
 
     async def test_manual_failed_photo_does_not_leak_url_or_interrupt_remaining_photos(self):
         self.require_fonts()
-        content = dict(text="正文", link="https://example.com/post-1", images=["first", "second"])
+        content = dict(text="正文", link="https://example.com/post-1", show_original_link=True,
+                       images=["first", "second"])
         for failed_warning in (False, True):
             replies = []
 
@@ -199,6 +244,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         await self.enable_translation()
         await self.configure_group("正文 仅原文", "original")
         await self.configure_group("正文 原文加译文", "both")
+        await self.configure_group("查看原文 开", "both")
         self.feed.entries[0]["summary"] += '<img src="https://example.com/1.jpg">' * 2 + '<img src="https://example.com/2.jpg">'
         from nsy.plugins.rssget.format_json import PLATFORMS
         translate = AsyncMock(return_value="翻译结果")
@@ -209,7 +255,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         self.assertEqual(len(await self.details()), 3)
         for group, mode in [("default", card.TRANSLATED), ("original", card.ORIGINAL), ("both", card.BOTH)]:
             messages = [message for g, message in self.bot.sent if g == group]
-            self.assert_article(messages, (b"image", b"image"))
+            self.assert_article(messages, (b"image", b"image"), link=group == "both")
             pages = card.layout_body(card.select_body("第一篇正文", "翻译结果", mode))
             expected = card.render_page(dict(username="测试", account="account", platform="test",
                                              time="2026-10-13 20:00"), pages, 0)
@@ -339,6 +385,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         from nsy import qq_utils
 
         await self.seed()
+        await self.configure_group("查看原文 开")
         body = "今天很开心，明天再见！" * 90
         self.feed.entries[0]["summary"] = body + '<img src="https://example.com/1.jpg">'
         observations = []
@@ -351,7 +398,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         await self.run_scheduled()
         pages = len(card.layout_body(card.Body(body, "")))
         self.assertGreater(pages, 1)
-        self.assert_article([message for _, message in self.bot.sent], (b"image",), pages)
+        self.assert_article([message for _, message in self.bot.sent], (b"image",), pages, link=True)
         self.assertEqual(observations, [(0, True)] * pages + [(0, False), (0, True)])
         self.assertEqual(len(await self.details()), 1)
 
@@ -391,7 +438,8 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
                 self.assertEqual(len(self.bot.sent), 1)
                 text = self.bot.sent[0][1].data["markdown"].content
                 self.assertIn("正文中文", text)
-                self.assertIn("[查看原文]", text)
+                self.assertNotIn("查看原文", text)
+                self.assertNotIn("https://example.com/post-1", text)
                 self.assertNotIn("原文保密", text)
                 self.assertNotIn("无正文", text)
 
@@ -416,7 +464,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
         with patch.object(self.functions, "send_group_message", deliver):
             await self.functions.rss_get.handle_markdown_send(
                 "group-a", {"text": first, "link": "https://example.org/page", "images": ["photo"]},
-                second, mode=card.BOTH,
+                second, mode=card.BOTH, show_original_link=True,
             )
         self.assertEqual(card_calls, 2)
         self.assertEqual(successes[0].type, "file_image")
@@ -430,6 +478,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
     async def test_link_failure_does_not_suppress_pictures_or_replay_cards(self):
         self.require_fonts()
         await self.seed()
+        await self.configure_group("查看原文 开")
         self.bot.failed_types.add("markdown")
         self.feed.entries[0]["summary"] += '<img src="https://example.com/1.jpg">'
         await self.run_scheduled()
@@ -441,7 +490,7 @@ class RSSCardDeliveryTests(RSSDeliveryCase):
     async def test_no_link_or_unknown_platform_does_not_create_false_metadata(self):
         self.require_fonts()
         await self.functions.rss_get.handle_markdown_send(
-            "group-a", dict(text="文章正文", username="名字", images=["a", "b"]),
+            "group-a", dict(text="文章正文", username="名字", images=["a", "b"]), show_original_link=True,
         )
         self.assertEqual([m.type for _, m in self.bot.sent], ["file_image"] * 3)
 

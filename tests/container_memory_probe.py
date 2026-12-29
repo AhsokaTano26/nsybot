@@ -129,7 +129,8 @@ async def probe():
                     session.add(models.Subscribe(id=f'{uid}-{group}', username=uid, group=group))
             for group in ('g1', 'g2'):
                 session.add(models.Groupconfig(group_id=group, if_need_trans=True, if_need_self_trans=True,
-                    if_need_translate=False, if_need_photo_num_mention=False, if_need_merged_message=False, push_limit=1))
+                    if_need_translate=False, if_need_photo_num_mention=False, if_need_merged_message=False,
+                    push_limit=1, show_original_link=True))
         bot = Bot()
         cfg = functions.config.model_copy(update={'rsshub_host': 'https://fixture.invalid', 'rsshub_host_back': []})
         async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as client:
@@ -236,7 +237,7 @@ async def probe():
                 content = {
                     'username': '测试账号❄️', 'account': 'fixture0', 'platform': 'Twitter',
                     'avatar_url': 'https://pbs.twimg.com/profile_images/fixture0/avatar.png',
-                    'article_mode': rss_card.BOTH, 'link': 'https://x.com/fixture/status/123',
+                    'article_mode': rss_card.BOTH, 'link': 'https://x.com/fixture/status/123', 'show_original_link': True,
                     'text': 'みかんをいただきました！🍊\nとてもおいしかったです。 #お知らせ\n' * 48,
                     'images': [f'https://fixture.invalid/{n}/image.png' for n in range(4)],
                 }
